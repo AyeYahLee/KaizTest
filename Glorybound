@@ -11,11 +11,17 @@ local VirtualUser = game:GetService("VirtualUser")
 local lp = Players.LocalPlayer
 local env = (getgenv and getgenv()) or _G
 local GUI_NAME = "AutoAbilityGui"
+local LOCK_FOLDER = "GB_SpotCage"
 local SAVE_DIR = "GBAutoAbility"
 local SAVE_FILE = SAVE_DIR .. "/settings.json"
 
 -- ============ unload any previous run ============
 if env.GB_AUTOABILITY_STOP then pcall(env.GB_AUTOABILITY_STOP) end
+if env.GB_SPOT_STOP then pcall(env.GB_SPOT_STOP) end   -- standalone spot-lock script, if it is running
+do
+	local leftover = workspace:FindFirstChild(LOCK_FOLDER)
+	if leftover then leftover:Destroy() end
+end
 
 local function clearOld(p)
 	if p then
@@ -54,6 +60,7 @@ local cfg = {
 	-- Misc
 	ANTI_AFK = false,
 	LOCK = false,        -- session-only (never saved): always starts OFF
+	LOCK_SIZE = 1.0,     -- half-width of the lock box in studs (the box never gets smaller than your body needs)
 	DEBUG = false,
 }
 local BOON_BUILDS = { "Smart", "Offense", "Sustain", "Farm Cash", "Support" }
@@ -62,11 +69,13 @@ local LIMITS = {
 	MARGIN      = { min = 0,  max = 0.2, step = 0.01 },
 	AURA_MELEE  = { min = 5,  max = 30,  step = 1 },
 	AURA_ARCHER = { min = 20, max = 120, step = 5 },
+	LOCK_SIZE   = { min = 0.5, max = 3,  step = 0.1 },
 }
 local SAVE_KEYS = {
 	"ENABLED", "MODE", "REQUIRE_ARENA", "RANGE", "MARGIN",
 	"KILL_AURA", "AURA_MELEE", "AURA_ARCHER", "ANTI_AFK", "DEBUG",
 	"BOON_ENABLED", "BOON_BUILD", "BOON_INSTANT", "BOON_LEGENDARY", "BOON_PRIORITY",
+	"LOCK_SIZE",
 }
 
 -- Auto Ability timing
@@ -80,6 +89,15 @@ local AURA_COOLDOWN = 0.1      -- seconds between swings
 local AURA_DOWNED_PAUSE = 15   -- studs: pause while a downed teammate is this close
 local AURA_MAX_LEAD = 12       -- studs: cap on archer aim-lead
 
+-- Position Lock (wall box)
+local LOCK_WALL_THICK = 6      -- thick walls so a fast dash cannot pass through
+local LOCK_WALL_HEIGHT = 14
+local LOCK_FAILSAFE = 0.75     -- studs past the walls before the safety net puts you back
+local LOCK_BODY_GAP = 0.15     -- extra studs around your body so limbs never touch the walls
+local LOCK_TELEPORT = 30       -- studs: a bigger jump is a game teleport (not fought, re-boxed where you land)
+local LOCK_SETTLE_TIME = 0.6   -- seconds a new character must stay still before it is boxed
+local LOCK_SETTLE_MOVE = 0.5   -- studs of movement that still count as "moving"
+
 -- Anti-AFK (same 60s interval as the AbyssLooper script)
 local AFK_INTERVAL = 60
 
@@ -92,18 +110,23 @@ local gui, main, icon, wakeNow
 local auraConn, afkThread, idledConn
 local boonThread, applyBoon
 local boonConns = {}
-local lockConn, lockHrp, lockPos, refreshLock
+-- all Position Lock state lives in ONE table (keeps top-level locals low):
+--   conn | boxed: cage, char, hrp, hum, pos, half | settling: sChar, sPos, sSince
+local lock = {}
 local saveThread, dirty = nil, false
 local function track(c) conns[#conns + 1] = c return c end
 
--- releases the position lock (safe to call any time, even when not locked)
+-- removes the box and forgets the character, but keeps the lock ON (death / teleport)
+local function dropCage()
+	if lock.cage then lock.cage:Destroy() lock.cage = nil end
+	lock.char, lock.hrp, lock.hum, lock.pos, lock.half = nil, nil, nil, nil, nil
+end
+
+-- fully releases the lock (toggle OFF, unload). Safe to call any time, even when not locked.
 local function unlock()
-	if lockConn then lockConn:Disconnect() lockConn = nil end
-	if lockHrp then
-		if lockHrp.Parent then lockHrp.Anchored = false end
-		lockHrp = nil
-	end
-	lockPos = nil
+	if lock.conn then lock.conn:Disconnect() lock.conn = nil end
+	dropCage()
+	lock.sChar, lock.sPos = nil, nil
 end
 
 local function isNum(v)
@@ -184,6 +207,7 @@ if saved then
 	cfg.KILL_AURA = saved.KILL_AURA == true
 	cfg.AURA_MELEE = clampNum(saved.AURA_MELEE, LIMITS.AURA_MELEE, cfg.AURA_MELEE)
 	cfg.AURA_ARCHER = clampNum(saved.AURA_ARCHER, LIMITS.AURA_ARCHER, cfg.AURA_ARCHER)
+	cfg.LOCK_SIZE = clampNum(saved.LOCK_SIZE, LIMITS.LOCK_SIZE, cfg.LOCK_SIZE)
 	cfg.ANTI_AFK = saved.ANTI_AFK == true
 	cfg.DEBUG = saved.DEBUG == true
 	cfg.BOON_ENABLED = saved.BOON_ENABLED == true
@@ -516,43 +540,142 @@ local function applyAntiAfk()
 end
 
 -- ============ Position Lock logic ============
--- Anchors your root part where it is. Only the POSITION is held, so Kill Aura can
--- still turn your avatar. The Heartbeat step is one distance compare per frame and
--- only moves you back if something (server teleport, knockback) displaced you.
-local function releaseLock()
-	cfg.LOCK = false
-	unlock()
-	if refreshLock then refreshLock() end
-end
-
-local function lockStep()
-	local hrp = lockHrp
-	if not hrp or not hrp.Parent then releaseLock() return end
-	if (hrp.Position - lockPos).Magnitude > 0.05 then
-		hrp.CFrame = CFrame.new(lockPos) * hrp.CFrame.Rotation
+-- While the toggle is ON, an invisible box (client-side parts, other players do not see them)
+-- surrounds your spot. Dashes and knockback push you into a "wall" and the game's own collision
+-- stops you: nothing is anchored on your character and nothing is dragged back every frame.
+--
+-- ONE Heartbeat connection lives exactly as long as the toggle is ON and handles everything:
+--   boxed           -> safety net only (a few number compares per frame, no allocations)
+--   died / respawn  -> box removed; once the new character stays still for a moment it is boxed there
+--   teleported far  -> not fought: box removed and re-made where you land
+-- Toggle OFF (or unload) removes the connection and the box. Nothing else is left behind.
+local applyLock
+do
+	-- horizontal radius containing every collidable body part at ANY turn angle
+	-- (the Kill Aura turns you, so a plain width measurement would not be safe)
+	local function bodyRadius(ch, center)
+		local r = 0
+		for _, d in ipairs(ch:GetDescendants()) do
+			if d:IsA("BasePart") and d.CanCollide then
+				local cf, sz = d.CFrame, d.Size
+				for _, ax in ipairs({ -1, 1 }) do
+					for _, ay in ipairs({ -1, 1 }) do
+						for _, az in ipairs({ -1, 1 }) do
+							local c = cf:PointToWorldSpace(Vector3.new(ax * sz.X / 2, ay * sz.Y / 2, az * sz.Z / 2))
+							local dx, dz = c.X - center.X, c.Z - center.Z
+							local dist = math.sqrt(dx * dx + dz * dz)
+							if dist > r then r = dist end
+						end
+					end
+				end
+			end
+		end
+		return r
 	end
-end
 
--- idempotent: never creates a second connection
-local function applyLock()
-	if cfg.LOCK and alive then
-		if lockConn then return end
+	-- returns the box folder, its half-width, and the minimum your body needs
+	local function buildLockCage(center, ch)
+		local folder = Instance.new("Folder")
+		folder.Name = LOCK_FOLDER
+		-- tightest box that cannot jam your body: never smaller than the body needs
+		local fit = bodyRadius(ch, center) + LOCK_BODY_GAP
+		local H, T, HT = math.max(cfg.LOCK_SIZE, fit), LOCK_WALL_THICK, LOCK_WALL_HEIGHT
+		local cy = center.Y - 3 + HT / 2 -- from just below the feet upward
+
+		local function wall(size, ox, oz)
+			local p = Instance.new("Part")
+			p.Name = "Wall"
+			p.Anchored = true
+			p.CanCollide = true
+			p.CanQuery = false
+			p.CanTouch = false
+			p.Transparency = 1
+			p.Size = size
+			p.CFrame = CFrame.new(center.X + ox, cy, center.Z + oz)
+			p.Parent = folder
+		end
+
+		local full = 2 * (H + T)
+		wall(Vector3.new(T, HT, full), H + T / 2, 0)
+		wall(Vector3.new(T, HT, full), -(H + T / 2), 0)
+		wall(Vector3.new(2 * H, HT, T), 0, H + T / 2)
+		wall(Vector3.new(2 * H, HT, T), 0, -(H + T / 2))
+		folder.Parent = workspace
+		return folder, H, fit
+	end
+
+	-- box the character where it stands right now
+	local function engage(ch, hrp, hum)
+		local pos = hrp.Position
+		local ok, cage, half, fit = pcall(buildLockCage, pos, ch)
+		if not ok then
+			if cfg.DEBUG then print("[Lock] could not build the box:", cage) end
+			return false
+		end
+		lock.cage, lock.half = cage, half
+		lock.char, lock.hrp, lock.hum, lock.pos = ch, hrp, hum, pos
+		lock.sChar, lock.sPos = nil, nil
+		if cfg.DEBUG then
+			print(("[Lock] box half-width %.2f (slider %.2f, body needs %.2f)"):format(half, cfg.LOCK_SIZE, fit))
+		end
+		return true
+	end
+
+	local TELE2 = LOCK_TELEPORT * LOCK_TELEPORT
+
+	local function lockStep()
 		local ch = lp.Character
+
+		-- boxed: safety net only
+		local boxed = lock.char
+		if boxed then
+			local hrp = lock.hrp
+			if ch ~= boxed or not hrp.Parent or lock.hum.Health <= 0 then
+				dropCage() -- died / respawning / character replaced: re-box once the new one settles
+				return
+			end
+			local p, pos = hrp.Position, lock.pos
+			local dx, dy, dz = p.X - pos.X, p.Y - pos.Y, p.Z - pos.Z
+			local flat2 = dx * dx + dz * dz
+			local reach = lock.half + LOCK_FAILSAFE
+			if flat2 + dy * dy > TELE2 then
+				dropCage() -- the game moved you far away: do not fight it, re-box where you land
+			elseif flat2 > reach * reach then
+				hrp.CFrame = CFrame.new(pos.X, p.Y, pos.Z) * hrp.CFrame.Rotation
+			end
+			return
+		end
+
+		-- not boxed: wait for a living character to stay still, then box it where it stands
 		local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
-		if not hrp then releaseLock() return end
-		lockHrp, lockPos = hrp, hrp.Position
-		hrp.AssemblyLinearVelocity = Vector3.zero
-		hrp.Anchored = true
-		lockConn = RunService.Heartbeat:Connect(lockStep)
-	elseif lockConn or lockHrp then
-		unlock()
+		local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+		if not hrp or not hum or hum.Health <= 0 then
+			lock.sChar, lock.sPos = nil, nil
+			return
+		end
+		local now, p, sp = os.clock(), hrp.Position, lock.sPos
+		if lock.sChar ~= ch or not sp or (p - sp).Magnitude > LOCK_SETTLE_MOVE then
+			lock.sChar, lock.sPos, lock.sSince = ch, p, now
+		elseif now - lock.sSince >= LOCK_SETTLE_TIME then
+			if not engage(ch, hrp, hum) then lock.sSince = now end -- retry after another settle period
+		end
+	end
+
+	-- idempotent: never creates a second connection or a second box
+	applyLock = function()
+		if cfg.LOCK and alive then
+			if lock.conn then return end
+			lock.conn = RunService.Heartbeat:Connect(lockStep)
+			-- box where you stand right now (no waiting); if you are dead, lockStep boxes the respawn
+			local ch = lp.Character
+			local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+			local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+			if hrp and hum and hum.Health > 0 then engage(ch, hrp, hum) end
+		elseif lock.conn then
+			unlock()
+		end
 	end
 end
-
--- new character (respawn) -> lock is released, you choose when to lock again
-track(lp.CharacterAdded:Connect(function()
-	if lockConn then releaseLock() end
-end))
 
 -- ============ GUI ============
 local BG      = Color3.fromRGB(18, 18, 24)
@@ -983,9 +1106,10 @@ makeNote(combatPage, "Swings at the nearest enemy, 10 times a second. Pauses whi
 
 -- Misc tab
 makeToggle(miscPage, "Anti-AFK", "ANTI_AFK", applyAntiAfk)
-refreshLock = makeToggle(miscPage, "Lock Position", "LOCK", applyLock)
+makeToggle(miscPage, "Lock Position", "LOCK", applyLock)
+makeSlider(miscPage, "Lock box size (studs)", "LOCK_SIZE", "%.1f")
 makeToggle(miscPage, "Debug prints", "DEBUG")
-makeNote(miscPage, "Lock holds your avatar in place and releases on respawn. Use it on solid ground.", 40)
+makeNote(miscPage, "Lock puts an invisible box around you: dashes still work but you stay put. It stays on through death and respawn (re-locks where you respawn once you stop moving) until you switch it off. Smaller box = tighter, but never smaller than your body needs (applies next time it locks).", 88)
 
 -- clean everything
 local cleanRow = newRow(miscPage, 36, "TextButton")
