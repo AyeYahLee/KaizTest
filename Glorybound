@@ -1,4 +1,4 @@
--- Glory Bound Tools: Auto Ability + Kill Aura + Anti-AFK + Auto Boon
+-- Glory Bound Tools: Auto Ability + Kill Aura + Auto Dash + Position Lock + Anti-AFK + Auto Boon
 -- Tabbed GUI (Ability | Combat | Misc | Boons), floating icon, saved settings, clean unload.
 -- Safe to re-execute: the previous run is fully unloaded first.
 
@@ -57,6 +57,10 @@ local cfg = {
 	BOON_INSTANT = false,
 	BOON_LEGENDARY = false,
 	BOON_PRIORITY = {},  -- boon ids, first = most wanted
+	-- Auto Dash
+	AUTO_DASH = false,
+	DASH_DOUBLE = true,  -- use the second charge too (off = only dash when fully recharged)
+	DASH_ARENA = true,   -- only dash while InArena
 	-- Misc
 	ANTI_AFK = false,
 	LOCK = false,        -- session-only (never saved): always starts OFF
@@ -75,7 +79,7 @@ local SAVE_KEYS = {
 	"ENABLED", "MODE", "REQUIRE_ARENA", "RANGE", "MARGIN",
 	"KILL_AURA", "AURA_MELEE", "AURA_ARCHER", "ANTI_AFK", "DEBUG",
 	"BOON_ENABLED", "BOON_BUILD", "BOON_INSTANT", "BOON_LEGENDARY", "BOON_PRIORITY",
-	"LOCK_SIZE",
+	"LOCK_SIZE", "AUTO_DASH", "DASH_DOUBLE", "DASH_ARENA",
 }
 
 -- Auto Ability timing
@@ -107,8 +111,8 @@ local AFK_INTERVAL = 60
 local alive = true
 local conns = {}
 local gui, main, icon, wakeNow
-local auraConn, afkThread, idledConn
-local boonThread, applyBoon
+local auraConn, afkThread, idledConn, dashThread
+local boonThread, applyBoon, applyDash
 local boonConns = {}
 -- all Position Lock state lives in ONE table (keeps top-level locals low):
 --   conn | boxed: cage, char, hrp, hum, pos, half | settling: sChar, sPos, sSince
@@ -170,6 +174,7 @@ local function stop()
 	if dirty then dirty = false save() end
 	if auraConn then auraConn:Disconnect() auraConn = nil end
 	if afkThread then pcall(task.cancel, afkThread) afkThread = nil end
+	if dashThread then pcall(task.cancel, dashThread) dashThread = nil end
 	if idledConn then idledConn:Disconnect() idledConn = nil end
 	if boonThread then pcall(task.cancel, boonThread) boonThread = nil end
 	for _, c in ipairs(boonConns) do pcall(function() c:Disconnect() end) end
@@ -209,6 +214,9 @@ if saved then
 	cfg.AURA_ARCHER = clampNum(saved.AURA_ARCHER, LIMITS.AURA_ARCHER, cfg.AURA_ARCHER)
 	cfg.LOCK_SIZE = clampNum(saved.LOCK_SIZE, LIMITS.LOCK_SIZE, cfg.LOCK_SIZE)
 	cfg.ANTI_AFK = saved.ANTI_AFK == true
+	cfg.AUTO_DASH = saved.AUTO_DASH == true
+	if type(saved.DASH_DOUBLE) == "boolean" then cfg.DASH_DOUBLE = saved.DASH_DOUBLE end
+	if type(saved.DASH_ARENA) == "boolean" then cfg.DASH_ARENA = saved.DASH_ARENA end
 	cfg.DEBUG = saved.DEBUG == true
 	cfg.BOON_ENABLED = saved.BOON_ENABLED == true
 	if table.find(BOON_BUILDS, saved.BOON_BUILD) then cfg.BOON_BUILD = saved.BOON_BUILD end
@@ -536,6 +544,160 @@ local function applyAntiAfk()
 	else
 		if afkThread then pcall(task.cancel, afkThread) afkThread = nil end
 		if idledConn then idledConn:Disconnect() idledConn = nil end
+	end
+end
+
+-- ============ Auto Dash logic ============
+-- Replaces an auto-clicker on the dash button.
+--
+-- NATIVE mode (preferred): calls the game's own dash function, CombatController.dash(). Your
+-- decompiled LobbyDashS1 shows the dash button calls exactly that and treats `true` as "dashed",
+-- so the remote, slide, effects, cooldown bar and every rule of the game run as for a real tap.
+-- The cooldown is read from CombatController.getCooldowns() (dashCharges, dashMaxCharges and
+-- dash = seconds until the next charge), so it dashes the moment a charge is ready and a refused
+-- dash never reaches the server.
+--
+-- REMOTE mode (fallback if the controller can't be used): sends Remotes.Dash itself, timed from
+-- your arena log: the server confirms a dash by setting Character.Dashing, the cooldown is
+-- StatSheet.dashCooldown (4s) counted from the first dash, and a second dash ~1.3s later works.
+--
+-- ONE thread exists only while the toggle is ON (handle stored, so no duplicates possible).
+do
+	local DIR = Vector3.new(0, 0, -1) -- REMOTE mode: local "forward", the shape the game sends
+	local ACCEPT_WAIT = 0.5           -- REMOTE mode: seconds to wait for Character.Dashing
+	local DOUBLE_GAP = 1.35           -- REMOTE mode: second dash this long after the first
+	local MARGIN = 0.05               -- REMOTE mode: extra seconds on top of the cooldown
+	local FALLBACK_CD = 4.0           -- REMOTE mode: used if StatSheet.dashCooldown can't be read
+	local RETRY = 0.25                -- REMOTE mode: first retry delay when refused (doubles, max 2s)
+
+	local function ddbg(fmt, ...)
+		if cfg.DEBUG then print("[Dash] " .. string.format(fmt, ...)) end
+	end
+
+	-- the game's controller, or nil if it is missing / has no dash()
+	local function nativeApi()
+		local ok, mod = pcall(function()
+			return require(lp.PlayerScripts.Controllers.CombatController)
+		end)
+		if ok and type(mod) == "table" and type(mod.dash) == "function" then return mod end
+		return nil
+	end
+
+	-- charges ready, max charges, seconds until the next charge (nil if unreadable)
+	local function dashState(api)
+		local f = api.getCooldowns
+		if type(f) ~= "function" then return nil end
+		local ok, t = pcall(f)
+		if not ok or type(t) ~= "table" then return nil end
+		return tonumber(t.dashCharges) or 0, tonumber(t.dashMaxCharges) or 0, tonumber(t.dash) or 0
+	end
+
+	local function cooldownSeconds()
+		local ok, v = pcall(function()
+			return require(lp.PlayerScripts.Controllers.ClientState).get().StatSheet.dashCooldown
+		end)
+		if ok and isNum(v) and v > 0.2 and v < 30 then return v end
+		return FALLBACK_CD
+	end
+
+	-- the character that may dash right now, or nil
+	local function dasher()
+		local ch = lp.Character
+		if not ch then return nil end
+		local hum = ch:FindFirstChildOfClass("Humanoid")
+		if not hum or hum.Health <= 0 or ch:GetAttribute("Downed") == true then return nil end
+		if cfg.DASH_ARENA and lp:GetAttribute("InArena") ~= true then return nil end
+		return ch
+	end
+
+	-- REMOTE mode: true once the server confirms the dash
+	local function accepted(ch)
+		local t = os.clock()
+		while os.clock() - t < ACCEPT_WAIT do
+			if ch:GetAttribute("Dashing") == true then return true end
+			task.wait(0.03)
+		end
+		return false
+	end
+
+	-- REMOTE mode: one full dash cycle; returns how long to wait before the next one
+	local rfails = 0
+	local function remoteCycle(ch)
+		if ch:GetAttribute("Dashing") == true then return 0.2 end
+		local r = remotes:FindFirstChild("Dash")
+		if not r then
+			ddbg("Remotes.Dash not found (retrying every 2s)")
+			return 2
+		end
+		local t0 = os.clock()
+		r:FireServer(DIR)
+		if not accepted(ch) then
+			rfails += 1
+			local delay = math.min(RETRY * 2 ^ (rfails - 1), 2)
+			ddbg("dash not accepted (%d in a row), retry in %.2fs", rfails, delay)
+			return delay
+		end
+		rfails = 0
+		if cfg.DASH_DOUBLE then
+			local rest = DOUBLE_GAP - (os.clock() - t0)
+			if rest > 0 then task.wait(rest) end
+			if alive and cfg.AUTO_DASH and dasher() == ch then r:FireServer(DIR) end
+		end
+		local cd = cooldownSeconds()
+		ddbg("dash accepted, next in %.2fs", cd)
+		return math.max(cd + MARGIN - (os.clock() - t0), 0.05)
+	end
+
+	-- idempotent: never creates a second thread
+	applyDash = function()
+		if cfg.AUTO_DASH and alive then
+			if dashThread then return end
+			dashThread = task.spawn(function()
+				local native = nativeApi()
+				rfails = 0
+				ddbg(native and "using the game's own dash (CombatController.dash)"
+					or "CombatController not usable: sending Remotes.Dash directly")
+				local fails = 0
+				while alive and cfg.AUTO_DASH do
+					local ch = dasher()
+					if not ch then
+						task.wait(0.2) -- can't dash right now (dead, downed, lobby)
+					elseif native then
+						local have, max, rem = dashState(native)
+						local blocked = false
+						if have then
+							if max > 0 then
+								blocked = have < (cfg.DASH_DOUBLE and 1 or max) -- off = wait for a full recharge
+							else
+								blocked = rem > 0
+							end
+						end
+						if blocked then
+							task.wait(math.clamp(rem or 0, 0.05, 1)) -- sleep until the next charge
+						else
+							local ok, res = pcall(native.dash)
+							if not ok then
+								ddbg("CombatController.dash() errored (%s): switching to Remotes.Dash", tostring(res))
+								native = nil
+							elseif res == true then
+								fails = 0
+								ddbg("dashed (game dash)")
+								task.wait(0.1)
+							else
+								fails += 1 -- the game refused (lockout between dashes, stun, ...): no remote was sent
+								task.wait(math.min(0.1 * 2 ^ (fails - 1), 0.25))
+							end
+						end
+					else
+						task.wait(remoteCycle(ch))
+					end
+				end
+				if dashThread == coroutine.running() then dashThread = nil end
+			end)
+		elseif dashThread then
+			pcall(task.cancel, dashThread)
+			dashThread = nil
+		end
 	end
 end
 
@@ -1103,6 +1265,10 @@ end)
 makeSlider(combatPage, "Melee range", "AURA_MELEE", "%d")
 makeSlider(combatPage, "Archer range", "AURA_ARCHER", "%d")
 makeNote(combatPage, "Swings at the nearest enemy, 10 times a second. Pauses while a downed teammate is within 15 studs, and outside the arena.", 52)
+makeToggle(combatPage, "Auto Dash", "AUTO_DASH", applyDash)
+makeToggle(combatPage, "Double dash", "DASH_DOUBLE")
+makeToggle(combatPage, "Dash only in arena", "DASH_ARENA")
+makeNote(combatPage, "Calls the game's own dash the moment a charge is ready, so effects and the cooldown bar work like a real tap and no auto-clicker is needed. Double dash = also use the second charge. Falls back to sending the dash remote if the game's dash can't be used. Pairs well with Lock Position. Debug prints shows each dash.", 100)
 
 -- Misc tab
 makeToggle(miscPage, "Anti-AFK", "ANTI_AFK", applyAntiAfk)
@@ -1612,3 +1778,4 @@ updateIcon()
 applyKillAura()  -- resumes Kill Aura if it was saved ON
 applyAntiAfk()   -- resumes Anti-AFK if it was saved ON
 applyBoon()      -- resumes Auto Boon if it was saved ON
+applyDash()      -- resumes Auto Dash if it was saved ON
