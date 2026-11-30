@@ -1,4 +1,4 @@
--- Glory Bound Tools: Auto Ability + Kill Aura + Auto Dash + Position Lock + Anti-AFK + Auto Boon
+-- Glory Bound Tools: Auto Ability + Kill Aura + Auto Dash + Position Lock + Door Position + Anti-AFK + Auto Boon
 -- Tabbed GUI (Ability | Combat | Misc | Boons), floating icon, saved settings, clean unload.
 -- Safe to re-execute: the previous run is fully unloaded first.
 
@@ -65,6 +65,9 @@ local cfg = {
 	ANTI_AFK = false,
 	LOCK = false,        -- session-only (never saved): always starts OFF
 	LOCK_SIZE = 1.0,     -- half-width of the lock box in studs (the box never gets smaller than your body needs)
+	DOOR = false,        -- Door Position enabled: SAVED, so it walks to the door once on the next start
+	DOOR_LOCK = false,   -- turn Lock Position on after a finished door walk
+	-- DOOR_X / DOOR_Y / DOOR_Z: the saved door spot (your feet), set with "Set door here" and saved
 	DEBUG = false,
 }
 local BOON_BUILDS = { "Smart", "Offense", "Sustain", "Farm Cash", "Support" }
@@ -80,6 +83,7 @@ local SAVE_KEYS = {
 	"KILL_AURA", "AURA_MELEE", "AURA_ARCHER", "ANTI_AFK", "DEBUG",
 	"BOON_ENABLED", "BOON_BUILD", "BOON_INSTANT", "BOON_LEGENDARY", "BOON_PRIORITY",
 	"LOCK_SIZE", "AUTO_DASH", "DASH_DOUBLE", "DASH_ARENA",
+	"DOOR", "DOOR_LOCK", "DOOR_X", "DOOR_Y", "DOOR_Z",
 }
 
 -- Auto Ability timing
@@ -117,6 +121,9 @@ local boonConns = {}
 -- all Position Lock state lives in ONE table (keeps top-level locals low):
 --   conn | boxed: cage, char, hrp, hum, pos, half | settling: sChar, sPos, sSince
 local lock = {}
+-- Door Position state, also one table: thread | walking (Kill Aura / Auto Dash pause while true) | blocked (route
+-- listener) | startup | lockedByDoor | cancel() refresh() refreshLock() saveHere() setCoords() parse() setStatus()
+local door = {}
 local saveThread, dirty = nil, false
 local function track(c) conns[#conns + 1] = c return c end
 
@@ -180,6 +187,8 @@ local function stop()
 	for _, c in ipairs(boonConns) do pcall(function() c:Disconnect() end) end
 	table.clear(boonConns)
 	unlock()
+	if door.thread then pcall(task.cancel, door.thread) door.thread = nil end
+	if door.cancel then pcall(door.cancel) end
 	for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
 	table.clear(conns)
 	if wakeNow then pcall(wakeNow) end
@@ -213,6 +222,11 @@ if saved then
 	cfg.AURA_MELEE = clampNum(saved.AURA_MELEE, LIMITS.AURA_MELEE, cfg.AURA_MELEE)
 	cfg.AURA_ARCHER = clampNum(saved.AURA_ARCHER, LIMITS.AURA_ARCHER, cfg.AURA_ARCHER)
 	cfg.LOCK_SIZE = clampNum(saved.LOCK_SIZE, LIMITS.LOCK_SIZE, cfg.LOCK_SIZE)
+	cfg.DOOR = saved.DOOR == true
+	cfg.DOOR_LOCK = saved.DOOR_LOCK == true
+	if isNum(saved.DOOR_X) and isNum(saved.DOOR_Y) and isNum(saved.DOOR_Z) then
+		cfg.DOOR_X, cfg.DOOR_Y, cfg.DOOR_Z = saved.DOOR_X, saved.DOOR_Y, saved.DOOR_Z
+	end
 	cfg.ANTI_AFK = saved.ANTI_AFK == true
 	cfg.AUTO_DASH = saved.AUTO_DASH == true
 	if type(saved.DASH_DOUBLE) == "boolean" then cfg.DASH_DOUBLE = saved.DASH_DOUBLE end
@@ -434,6 +448,10 @@ local function leadAim(target, origin)
 end
 
 local function auraTick()
+	if door.walking then -- Door Position has priority: no facing / swings until the walk ends
+		whyAura("paused: Door Position is walking you to the door")
+		return
+	end
 	if lp:GetAttribute("InArena") == false then return end
 	local ch = lp.Character
 	if not ch or ch:GetAttribute("Downed") == true then return end
@@ -602,6 +620,7 @@ do
 
 	-- the character that may dash right now, or nil
 	local function dasher()
+		if door.walking then return nil end -- a dash would throw the door walk off its route
 		local ch = lp.Character
 		if not ch then return nil end
 		local hum = ch:FindFirstChildOfClass("Humanoid")
@@ -835,6 +854,341 @@ do
 			if hrp and hum and hum.Health > 0 then engage(ch, hrp, hum) end
 		elseif lock.conn then
 			unlock()
+		end
+	end
+end
+
+-- ============ Door Position logic ============
+-- Walks you to the saved door spot the way a player would: the Humanoid's own MoveTo along a
+-- PathfindingService route. Collision stays on, so every wall and obstacle is respected (no
+-- teleport, no tween, no noclip), and WalkSpeed is never touched.
+--
+-- Lifecycle (one thread, only while a walk is in progress):
+--   * toggle ON (or saved ON when the script starts) -> ONE walk to the door. When it finishes the
+--     thread ends: nothing polls, nothing chases you. The toggle simply stays ON as "enabled".
+--   * displaced / respawned afterwards -> nothing happens until you toggle it OFF and ON again.
+--   * toggle OFF / unload -> the thread is cancelled and the Humanoid is told to stand still at once.
+-- While the walk is active door.walking is true: Kill Aura (it rewrites your CFrame every frame to
+-- face enemies) and Auto Dash stand down, then resume by themselves the moment the walk ends.
+-- Cost while walking: 10 checks a second. A route is computed once, and again only when you are
+-- displaced, stuck, or the route is blocked; every failure path is bounded.
+local applyDoor
+do
+	local PathfindingService = game:GetService("PathfindingService")
+	local FINAL_TOL = 1.2     -- horizontal studs from the saved spot that count as "on it" (MoveTo stops about this close)
+	local CLOSE_ENOUGH = 3.0  -- if a wall / your own body stops you short, this near is accepted as the closest reachable spot
+	local REACH = 2.0         -- in-between waypoints count as reached at this distance
+	local TICK = 0.1          -- progress check interval (seconds)
+	local STUCK_TIME = 1.2    -- seconds without moving about a stud = stuck
+	local END_STUCK = 0.6     -- on the final waypoint, stopping this long means "can't get closer"
+	local WAYPOINT_MAX = 6    -- seconds allowed for one waypoint
+	local MAX_FAILS = 4       -- failed plans / stuck events in a row before giving up
+	local PLAN_BACKOFF = 1    -- seconds between failed plans
+	local MAX_STEP = 6        -- horizontal studs in one tick that cannot be walking (knockback, teleport)
+	local NO_CHAR_MAX = 60    -- seconds without a character before giving up
+	local COORD_LIMIT = 100000
+
+	local function dbg(fmt, ...)
+		if cfg.DEBUG then print("[Door] " .. string.format(fmt, ...)) end
+	end
+
+	local function status(text)
+		if door.setStatus then door.setStatus(text) end
+		dbg("%s", text)
+	end
+
+	local function flat(a, b)
+		local dx, dz = a.X - b.X, a.Z - b.Z
+		return math.sqrt(dx * dx + dz * dz)
+	end
+
+	-- character, root part, humanoid (only while alive)
+	local function charParts()
+		local ch = lp.Character
+		local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
+		local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+		if hrp and hum and hum.Health > 0 then return ch, hrp, hum end
+	end
+
+	-- where your feet are (pathfinding wants ground-level points)
+	local function feetOf(hrp, hum)
+		local up = hum.RigType == Enum.HumanoidRigType.R6 and 3 or (hum.HipHeight + hrp.Size.Y / 2)
+		return hrp.Position - Vector3.new(0, up, 0)
+	end
+
+	-- stunned / seated / downed characters simply wait instead of counting as "stuck"
+	local function canWalk(ch, hum)
+		return hum.WalkSpeed > 0.5 and not hum.PlatformStand and not hum.Sit and ch:GetAttribute("Downed") ~= true
+	end
+
+	-- stand still, drop the route listener, release the Kill Aura / Auto Dash pause
+	local function halt()
+		door.walking = false
+		if door.blocked then door.blocked:Disconnect() door.blocked = nil end
+		local _, hrp, hum = charParts()
+		if hum then hum:MoveTo(hrp.Position) end
+	end
+	door.cancel = halt
+
+	-- a precondition failed: switch the feature off (and remember that)
+	local function refuse(msg)
+		cfg.DOOR = false
+		halt()
+		status(msg)
+		if door.refresh then door.refresh() end
+		scheduleSave()
+	end
+
+	-- the walk is over. The toggle is left as it is (ON = "enabled"); nothing keeps running.
+	local function conclude(ok, msg)
+		halt()
+		status(msg)
+		if ok and cfg.DOOR_LOCK and not cfg.LOCK then
+			-- only reached after a genuinely finished walk, never while moving or after a failed route
+			cfg.LOCK = true
+			door.lockedByDoor = true
+			applyLock()
+			if door.refreshLock then door.refreshLock() end
+		end
+	end
+
+	---------------------------------------------------------------- saved spot
+	local function validCoord(v)
+		return type(v) == "number" and v == v and math.abs(v) <= COORD_LIMIT
+	end
+
+	-- "x, y, z" (commas, spaces, brackets or Vector3.new(...) all work) -> x, y, z or nil
+	door.parse = function(text)
+		local nums = {}
+		for tok in tostring(text):gmatch("[-+]?%d*%.?%d+") do nums[#nums + 1] = tonumber(tok) end
+		if #nums ~= 3 then return nil end
+		return nums[1], nums[2], nums[3]
+	end
+
+	local function retarget()
+		-- coordinates changed while a walk is running: restart it toward the new spot
+		if door.thread and cfg.DOOR then
+			pcall(task.cancel, door.thread)
+			door.thread = nil
+			halt()
+			applyDoor()
+		end
+	end
+
+	door.setCoords = function(x, y, z)
+		if not (validCoord(x) and validCoord(y) and validCoord(z)) then return false end
+		cfg.DOOR_X, cfg.DOOR_Y, cfg.DOOR_Z = x, y, z
+		scheduleSave()
+		retarget()
+		return true
+	end
+
+	-- "Set door here": your current feet position
+	door.saveHere = function()
+		local ch, hrp, hum = charParts()
+		if not ch then return false end
+		local f = feetOf(hrp, hum)
+		return door.setCoords(f.X, f.Y, f.Z)
+	end
+
+	---------------------------------------------------------------- the walk
+	-- finished only once the character has actually stopped (2 still ticks in a row)
+	local function stopped(hrp)
+		local still = 0
+		for _ = 1, 10 do
+			local v = hrp.AssemblyLinearVelocity
+			if v.X * v.X + v.Z * v.Z < 1 then
+				still += 1
+				if still >= 2 then return true end
+			else
+				still = 0
+			end
+			task.wait(TICK)
+		end
+		return false
+	end
+
+	-- right after joining the game may still be moving you into place: let that settle first
+	local function waitStable()
+		local t0, ref, refT = os.clock(), nil, 0
+		while alive and cfg.DOOR and os.clock() - t0 < 10 do
+			local _, hrp = charParts()
+			if hrp then
+				local p = hrp.Position
+				if ref and flat(p, ref) <= 1 then
+					if os.clock() - refT >= 1 then return end
+				else
+					ref, refT = p, os.clock()
+				end
+			end
+			task.wait(TICK)
+		end
+	end
+
+	local function run(startup)
+		local target = Vector3.new(cfg.DOOR_X, cfg.DOOR_Y, cfg.DOOR_Z)
+		door.walking = true -- Kill Aura and Auto Dash step aside until halt()
+		status("walking to the door...")
+		if startup then waitStable() end
+
+		local path = PathfindingService:CreatePath({
+			AgentRadius = 2, AgentHeight = 5, AgentCanJump = true, AgentCanClimb = false, WaypointSpacing = 4,
+		})
+		local nextIdx, replan, fails, noted = 1, false, 0, false
+		door.blocked = path.Blocked:Connect(function(idx)
+			if idx >= nextIdx then replan = true end
+		end)
+
+		-- walk the waypoints of one route; returns why it stopped
+		local function follow(ch, hrp, hum, wps)
+			for i = 2, #wps do -- waypoint 1 is where the route started
+				nextIdx = i
+				local wp = wps[i]
+				local isLast = i == #wps
+				local reach = isLast and FINAL_TOL or REACH
+				local stuckLimit = isLast and END_STUCK or STUCK_TIME
+				if wp.Action == Enum.PathWaypointAction.Jump then hum.Jump = true end
+				hum:MoveTo(wp.Position)
+				local now = os.clock()
+				local last, progPos, progT, t0, wasDash = hrp.Position, hrp.Position, now, now, false
+				while alive and cfg.DOOR do
+					task.wait(TICK)
+					if not hrp.Parent or hum.Health <= 0 then return "died" end
+					if cfg.LOCK then return "lock" end
+					local p = hrp.Position
+					now = os.clock()
+					if ch:GetAttribute("Dashing") == true then
+						-- a dash moves you on its own: let it finish, then re-plan from where it ended
+						wasDash, last, progPos, progT = true, p, p, now
+					else
+						if wasDash then return "displaced" end
+						if flat(p, target) <= FINAL_TOL then return "arrived" end
+						if flat(p, wp.Position) <= reach and math.abs(p.Y - wp.Position.Y) < 7 then
+							fails = 0
+							break -- reached: next waypoint
+						end
+						if replan then return "blocked" end
+						if flat(p, last) > MAX_STEP then return "displaced" end
+						last = p
+						if not canWalk(ch, hum) then
+							progPos, progT = p, now
+						elseif (p - progPos).Magnitude >= 1 then
+							progPos, progT = p, now
+						elseif now - progT >= stuckLimit then
+							-- stopped moving: on the last leg that just means "as close as this spot allows"
+							if isLast and flat(p, target) <= CLOSE_ENOUGH then return "closest" end
+							return "stuck"
+						end
+						if now - t0 > WAYPOINT_MAX then return "timeout" end
+					end
+				end
+				if not (alive and cfg.DOOR) then return "cancelled" end
+			end
+			return "done"
+		end
+
+		local noCharT, confirms, settles = nil, 0, 0
+		while alive and cfg.DOOR do
+			local ch, hrp, hum = charParts()
+			if not ch then
+				local now = os.clock()
+				noCharT = noCharT or now
+				if now - noCharT > NO_CHAR_MAX then return conclude(false, "gave up: no character") end
+				task.wait(0.3) -- dead / respawning: carry on with the next character
+			else
+				noCharT = nil
+				if cfg.LOCK then
+					return conclude(false, "cancelled: Lock Position was turned on (its walls would block you)")
+				elseif flat(hrp.Position, target) <= FINAL_TOL then
+					-- on the spot: finished only once the character has actually stopped
+					if stopped(hrp) or confirms >= 2 then
+						return conclude(true, ("arrived (%.1f studs from the saved spot)"):format(flat(hrp.Position, target)))
+					end
+					confirms += 1
+				elseif not canWalk(ch, hum) then
+					task.wait(0.3) -- stunned / seated / downed
+				else
+					if not noted then
+						noted = true
+						dbg("walking at WalkSpeed %.1f (never changed by this feature; expected 17.5)", hum.WalkSpeed)
+					end
+					local ok = pcall(path.ComputeAsync, path, feetOf(hrp, hum), target)
+					if not ok or path.Status ~= Enum.PathStatus.Success then
+						fails += 1
+						dbg("no route found (%d/%d)", fails, MAX_FAILS)
+						if fails >= MAX_FAILS then
+							return conclude(false, "gave up: no route to the door (toggle off and on to retry)")
+						end
+						task.wait(PLAN_BACKOFF)
+					else
+						replan = false
+						local why = follow(ch, hrp, hum, path:GetWaypoints())
+						if why == "arrived" then
+							settles += 1 -- the top of the loop confirms the stop; bounded so it can't loop forever
+							if settles > 5 then
+								return conclude(true, ("arrived (%.1f studs from the saved spot)"):format(flat(hrp.Position, target)))
+							end
+						elseif why == "closest" then
+							stopped(hrp)
+							return conclude(true, ("arrived at the closest reachable spot (%.1f studs from the saved one)")
+								:format(flat(hrp.Position, target)))
+						elseif why == "cancelled" then
+							return
+						elseif why == "lock" then
+							return conclude(false, "cancelled: Lock Position was turned on (its walls would block you)")
+						elseif why == "displaced" or why == "blocked" or why == "died" then
+							dbg("%s: re-planning", why)
+							task.wait(0.25) -- re-plans can never run more than a few times a second
+						elseif why == "stuck" or why == "timeout" then
+							fails += 1
+							dbg("%s (%d/%d)", why, fails, MAX_FAILS)
+							if fails >= MAX_FAILS then
+								return conclude(false, "gave up: stuck against an obstacle (toggle off and on to retry)")
+							end
+							local _, _, h = charParts()
+							if h then h.Jump = true end -- hop like a player would, then re-plan
+							task.wait(0.3)
+						end
+					end
+				end
+			end
+		end
+	end
+
+	-- idempotent: never creates a second thread
+	applyDoor = function()
+		if cfg.DOOR and alive then
+			if door.thread then return end
+			if not (isNum(cfg.DOOR_X) and isNum(cfg.DOOR_Y) and isNum(cfg.DOOR_Z)) then
+				return refuse('no door spot saved: use "Set door here" or type x, y, z and press Apply')
+			end
+			if cfg.LOCK then
+				if door.lockedByDoor then
+					-- the lock came from the last door walk: release it so its walls don't block this one
+					cfg.LOCK = false
+					door.lockedByDoor = false
+					applyLock()
+					if door.refreshLock then door.refreshLock() end
+				else
+					return refuse("turn Lock Position off first (its walls would block the walk)")
+				end
+			end
+			local startup = door.startup
+			door.startup = nil
+			door.thread = task.spawn(function()
+				run(startup)
+				door.walking = false
+				if door.thread == coroutine.running() then door.thread = nil end
+			end)
+			-- the walk can end before its first yield: don't keep a dead handle
+			if door.thread and coroutine.status(door.thread) == "dead" then door.thread = nil end
+		else
+			if door.thread then
+				pcall(task.cancel, door.thread)
+				door.thread = nil
+				halt()
+			end
+			status("off")
 		end
 	end
 end
@@ -1272,10 +1626,99 @@ makeNote(combatPage, "Calls the game's own dash the moment a charge is ready, so
 
 -- Misc tab
 makeToggle(miscPage, "Anti-AFK", "ANTI_AFK", applyAntiAfk)
-makeToggle(miscPage, "Lock Position", "LOCK", applyLock)
+door.refreshLock = makeToggle(miscPage, "Lock Position", "LOCK", function()
+	door.lockedByDoor = false -- a manual change takes the lock out of the door walk's hands
+	applyLock()
+end)
 makeSlider(miscPage, "Lock box size (studs)", "LOCK_SIZE", "%.1f")
 makeToggle(miscPage, "Debug prints", "DEBUG")
 makeNote(miscPage, "Lock puts an invisible box around you: dashes still work but you stay put. It stays on through death and respawn (re-locks where you respawn once you stop moving) until you switch it off. Smaller box = tighter, but never smaller than your body needs (applies next time it locks).", 88)
+
+door.refresh = makeToggle(miscPage, "Door Position", "DOOR", applyDoor)
+makeToggle(miscPage, "Lock when it arrives", "DOOR_LOCK")
+
+-- status line (updated only when the walk changes state)
+local doorStatus = newRow(miscPage, 24)
+local doorStatusLbl = Instance.new("TextLabel")
+doorStatusLbl.Size = UDim2.new(1, -20, 1, 0)
+doorStatusLbl.Position = UDim2.fromOffset(10, 0)
+doorStatusLbl.BackgroundTransparency = 1
+doorStatusLbl.TextColor3 = DIM
+doorStatusLbl.Font = Enum.Font.Gotham
+doorStatusLbl.TextSize = 11
+doorStatusLbl.TextXAlignment = Enum.TextXAlignment.Left
+doorStatusLbl.TextTruncate = Enum.TextTruncate.AtEnd
+doorStatusLbl.Parent = doorStatus
+door.setStatus = function(t) doorStatusLbl.Text = "Door: " .. t end
+door.setStatus(cfg.DOOR and "starting..." or "off")
+
+-- manual coordinates: one field ("x, y, z") + Apply, validated before anything is stored
+local function coordText()
+	if isNum(cfg.DOOR_X) and isNum(cfg.DOOR_Y) and isNum(cfg.DOOR_Z) then
+		return string.format("%.1f, %.1f, %.1f", cfg.DOOR_X, cfg.DOOR_Y, cfg.DOOR_Z)
+	end
+	return ""
+end
+local coordRow = newRow(miscPage, 38)
+local coordBox = Instance.new("TextBox")
+coordBox.Size = UDim2.new(1, -92, 0, 26)
+coordBox.Position = UDim2.fromOffset(8, 6)
+coordBox.BackgroundColor3 = Color3.fromRGB(14, 14, 20)
+coordBox.TextColor3 = ACCENT
+coordBox.PlaceholderText = "x, y, z"
+coordBox.PlaceholderColor3 = DIM
+coordBox.Font = Enum.Font.GothamBold
+coordBox.TextSize = 13
+coordBox.ClearTextOnFocus = false
+coordBox.BorderSizePixel = 0
+coordBox.Text = coordText()
+coordBox.Parent = coordRow
+Instance.new("UICorner", coordBox).CornerRadius = UDim.new(0, 6)
+local applyBtn = Instance.new("TextButton")
+applyBtn.Size = UDim2.fromOffset(70, 26)
+applyBtn.Position = UDim2.new(1, -78, 0, 6)
+applyBtn.BackgroundColor3 = Color3.fromRGB(45, 90, 150)
+applyBtn.TextColor3 = Color3.new(1, 1, 1)
+applyBtn.Font = Enum.Font.GothamBold
+applyBtn.TextSize = 13
+applyBtn.Text = "Apply"
+applyBtn.BorderSizePixel = 0
+applyBtn.Parent = coordRow
+Instance.new("UICorner", applyBtn).CornerRadius = UDim.new(0, 6)
+
+local function flashApply(text, color)
+	applyBtn.Text, applyBtn.BackgroundColor3 = text, color
+	task.delay(1.4, function()
+		if applyBtn.Parent then
+			applyBtn.Text, applyBtn.BackgroundColor3 = "Apply", Color3.fromRGB(45, 90, 150)
+		end
+	end)
+end
+
+local doorRow = newRow(miscPage, 36, "TextButton")
+doorRow.BackgroundColor3 = Color3.fromRGB(45, 90, 150)
+doorRow.TextColor3 = Color3.new(1, 1, 1)
+doorRow.Font = Enum.Font.GothamBold
+doorRow.TextSize = 13
+doorRow.Text = "📍 Set door here  (use my current spot)"
+
+track(applyBtn.MouseButton1Click:Connect(function()
+	local x, y, z = door.parse(coordBox.Text)
+	if x and door.setCoords(x, y, z) then
+		coordBox.Text = coordText()
+		flashApply("Saved", Color3.fromRGB(40, 140, 60))
+	else
+		flashApply("Invalid", Color3.fromRGB(170, 50, 50)) -- nothing was stored, the old spot is untouched
+	end
+end))
+track(doorRow.MouseButton1Click:Connect(function()
+	if door.saveHere() then
+		coordBox.Text = coordText()
+	else
+		print("[Door] can't save the door spot right now: no living character")
+	end
+end))
+makeNote(miscPage, "Door Position walks you to the saved spot ONCE (normal walking along a route that respects every wall and obstacle; no teleport, no noclip). It stays ON afterwards but never chases you if you are moved: toggle it off and on to go again. The toggle and the spot are remembered, so after a rejoin it walks to the door once on start. Kill Aura and Auto Dash pause while it walks and resume by themselves. Lock when it arrives turns Lock Position on only after a finished walk.", 150)
 
 -- clean everything
 local cleanRow = newRow(miscPage, 36, "TextButton")
@@ -1779,3 +2222,6 @@ applyKillAura()  -- resumes Kill Aura if it was saved ON
 applyAntiAfk()   -- resumes Anti-AFK if it was saved ON
 applyBoon()      -- resumes Auto Boon if it was saved ON
 applyDash()      -- resumes Auto Dash if it was saved ON
+door.startup = true
+applyDoor()      -- if Door Position was saved ON: ONE walk to the door (never again unless re-toggled)
+door.startup = nil
