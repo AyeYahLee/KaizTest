@@ -62,7 +62,7 @@ local cfg = {
 	DASH_DOUBLE = true,  -- use the second charge too (off = only dash when fully recharged)
 	DASH_ARENA = true,   -- only dash while InArena
 	-- Auto Revive
-	AUTO_REVIVE = false, -- hold the revive prompt of a downed teammate in reach
+	AUTO_REVIVE = false,
 	-- Misc
 	ANTI_AFK = false,
 	LOCK = false,        -- session-only (never saved): always starts OFF
@@ -84,8 +84,8 @@ local SAVE_KEYS = {
 	"ENABLED", "MODE", "REQUIRE_ARENA", "RANGE", "MARGIN",
 	"KILL_AURA", "AURA_MELEE", "AURA_ARCHER", "ANTI_AFK", "DEBUG",
 	"BOON_ENABLED", "BOON_BUILD", "BOON_INSTANT", "BOON_LEGENDARY", "BOON_PRIORITY",
-	"LOCK_SIZE", "AUTO_DASH", "DASH_DOUBLE", "DASH_ARENA", "AUTO_REVIVE",
-	"DOOR", "DOOR_LOCK", "DOOR_X", "DOOR_Y", "DOOR_Z",
+	"LOCK_SIZE", "AUTO_DASH", "DASH_DOUBLE", "DASH_ARENA",
+	"DOOR", "DOOR_LOCK", "DOOR_X", "DOOR_Y", "DOOR_Z", "AUTO_REVIVE",
 }
 
 -- Auto Ability timing
@@ -126,10 +126,9 @@ local lock = {}
 -- Door Position state, also one table: thread | walking (Kill Aura / Auto Dash pause while true) | blocked (route
 -- listener) | startup | lockedByDoor | cancel() refresh() refreshLock() saveHere() setCoords() parse() setStatus()
 local door = {}
--- Auto Revive state, also one table: shown (weak set of the ReviveP prompts the game currently shows you) |
--- active (true while a prompt is held: Kill Aura / Auto Dash pause) | prompt (the prompt being held) |
--- wakeNow (ends the thread's sleep early) | thread
-local revive = { shown = setmetatable({}, { __mode = "k" }), active = false }
+-- Auto Revive state: thread | conns | current (prompt being held) | userHold | cancel()
+-- (door.reviving is set while it holds a prompt: Kill Aura and Auto Dash pause too)
+local revive = {}
 local saveThread, dirty = nil, false
 local function track(c) conns[#conns + 1] = c return c end
 
@@ -192,13 +191,11 @@ local function stop()
 	if boonThread then pcall(task.cancel, boonThread) boonThread = nil end
 	for _, c in ipairs(boonConns) do pcall(function() c:Disconnect() end) end
 	table.clear(boonConns)
-	if revive.prompt then pcall(revive.prompt.InputHoldEnd, revive.prompt) revive.prompt = nil end
-	revive.active = false
-	if revive.wakeNow then pcall(revive.wakeNow) end
-	if revive.thread then pcall(task.cancel, revive.thread) revive.thread = nil end
 	unlock()
 	if door.thread then pcall(task.cancel, door.thread) door.thread = nil end
 	if door.cancel then pcall(door.cancel) end
+	if revive.thread then pcall(task.cancel, revive.thread) revive.thread = nil end
+	if revive.cancel then pcall(revive.cancel) end
 	for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
 	table.clear(conns)
 	if wakeNow then pcall(wakeNow) end
@@ -232,6 +229,7 @@ if saved then
 	cfg.AURA_MELEE = clampNum(saved.AURA_MELEE, LIMITS.AURA_MELEE, cfg.AURA_MELEE)
 	cfg.AURA_ARCHER = clampNum(saved.AURA_ARCHER, LIMITS.AURA_ARCHER, cfg.AURA_ARCHER)
 	cfg.LOCK_SIZE = clampNum(saved.LOCK_SIZE, LIMITS.LOCK_SIZE, cfg.LOCK_SIZE)
+	cfg.AUTO_REVIVE = saved.AUTO_REVIVE == true
 	cfg.DOOR = saved.DOOR == true
 	cfg.DOOR_LOCK = saved.DOOR_LOCK == true
 	if isNum(saved.DOOR_X) and isNum(saved.DOOR_Y) and isNum(saved.DOOR_Z) then
@@ -241,7 +239,6 @@ if saved then
 	cfg.AUTO_DASH = saved.AUTO_DASH == true
 	if type(saved.DASH_DOUBLE) == "boolean" then cfg.DASH_DOUBLE = saved.DASH_DOUBLE end
 	if type(saved.DASH_ARENA) == "boolean" then cfg.DASH_ARENA = saved.DASH_ARENA end
-	cfg.AUTO_REVIVE = saved.AUTO_REVIVE == true
 	cfg.DEBUG = saved.DEBUG == true
 	cfg.BOON_ENABLED = saved.BOON_ENABLED == true
 	if table.find(BOON_BUILDS, saved.BOON_BUILD) then cfg.BOON_BUILD = saved.BOON_BUILD end
@@ -343,10 +340,6 @@ local function tryCast()
 	local flat = Vector3.new(lv.X, 0, lv.Z)
 	if flat.Magnitude < 0.001 then flat = Vector3.new(0, 0, -1) end
 
-	if revive.active then
-		revive.casts = (revive.casts or 0) + 1
-		if cfg.DEBUG then print("[AA] CAST during a revive hold") end
-	end
 	remote:FireServer(flat.Unit)
 	lastReason = nil
 	why("CAST (%s)", cfg.MODE)
@@ -463,12 +456,9 @@ local function leadAim(target, origin)
 end
 
 local function auraTick()
-	if door.walking then -- Door Position has priority: no facing / swings until the walk ends
-		whyAura("paused: Door Position is walking you to the door")
-		return
-	end
-	if revive.active then -- Auto Revive is holding a prompt: no facing / swings until it lets go
-		whyAura("paused: Auto Revive is reviving a teammate")
+	if door.walking or door.reviving then -- Door Position / Auto Revive have priority: no facing / swings
+		whyAura(door.reviving and "paused: Auto Revive is holding a revive prompt"
+			or "paused: Door Position is walking you to the door")
 		return
 	end
 	if lp:GetAttribute("InArena") == false then return end
@@ -639,7 +629,7 @@ do
 
 	-- the character that may dash right now, or nil
 	local function dasher()
-		if door.walking or revive.active then return nil end -- a dash would throw the door walk (or a revive hold) off
+		if door.walking or door.reviving then return nil end -- a dash would throw off a door walk or a revive hold
 		local ch = lp.Character
 		if not ch then return nil end
 		local hum = ch:FindFirstChildOfClass("Humanoid")
@@ -737,297 +727,6 @@ do
 			dashThread = nil
 		end
 	end
-end
-
--- ============ Auto Revive logic ============
--- Revives downed teammates the way a finger does: the game's own ReviveP prompt is held with
--- prompt:InputHoldBegin() and let go with prompt:InputHoldEnd() (exactly what the game's touch
--- button calls), so the progress bar, sounds and every server rule run as for a real hold.
--- Nothing is teleported and no remote is fired.
---
---   * Only prompts the game itself currently SHOWS you are used (ProximityPromptService
---     PromptShown / PromptHidden), so "in reach" is decided by the game: range, line of sight
---     and its own nearest-ally pick.
---   * Skipped: your own prompt, anyone a teammate is already reviving (ReviverUserId), and the paid
---     Robux "rise again" flow (ReviveOffer is only read, never touched).
---   * Retries are capped: 3 failed holds in a row rest that prompt for 8s.
---   * Kill Aura and Auto Dash pause while it holds (revive.active). Door Position has priority:
---     a revive never starts while the door walk is running.
---
--- ONE permanent thread; it sleeps while the toggle is off (5s) and PromptShown / the toggle wake it.
-do
-	local PPS = game:GetService("ProximityPromptService")
-	local GRACE = 2         -- seconds a hold may take on top of HoldDuration before it counts as failed
-	local REST_FAIL = 1.5   -- a failed hold rests that prompt this long
-	local REST_LONG = 8     -- ... and this long after MAX_TRIES failed holds in a row
-	local MAX_TRIES = 3
-	local STALL = 1.0       -- seconds of a hold with no server-side ReviveProgress before it is released and pressed again
-	local MAX_REPRESS = 2   -- re-presses allowed per hold
-	local progressSeen = false -- set once ReviveProgress was seen above 0 (proves the attribute works); re-press only after that
-	local HIDE_GRACE = 0.4  -- seconds to wait for Downed to clear after a nearly-finished hold's prompt vanishes
-	local IDLE = 1          -- seconds between checks while on with nothing to do (PromptShown wakes it sooner)
-	local IDLE_FAST = 0.1   -- seconds between checks while a ReviveP prompt is shown but not usable yet (attribute lag)
-	local OFF_SLEEP = 5     -- seconds between checks while the toggle is off (the toggle wakes it instantly)
-
-	local shown = revive.shown
-	local rest = setmetatable({}, { __mode = "k" })   -- prompt -> os.clock() until it is skipped
-	local fails = setmetatable({}, { __mode = "k" })  -- prompt -> failed holds in a row
-	local lastMsg
-
-	local function rdbg(fmt, ...)
-		if not cfg.DEBUG then return end
-		local msg = (select("#", ...) > 0) and string.format(fmt, ...) or fmt
-		if msg ~= lastMsg then
-			lastMsg = msg
-			print("[Revive] " .. msg)
-		end
-	end
-
-	-- sleeps up to t seconds; revive.wakeNow() ends it early (timer is cancelled, nothing piles up)
-	local function rsleep(t)
-		local th = coroutine.running()
-		local done = false
-		local timer
-		local function wake(fromTimer)
-			if done then return end
-			done = true
-			revive.wakeNow = nil
-			if not fromTimer and timer then pcall(task.cancel, timer) end
-			task.defer(th)
-		end
-		revive.wakeNow = function() wake(false) end
-		timer = task.delay(t, wake, true)
-		coroutine.yield()
-	end
-
-	local function poke()
-		if revive.wakeNow then revive.wakeNow() end
-	end
-
-	-- poll fast only while the game is showing a revive prompt (no new listeners, nothing to clean up)
-	local function idleWait()
-		if next(shown) ~= nil then return IDLE_FAST end
-		return IDLE
-	end
-
-	-- same walk the game uses: up to 6 parents until a Model with a Humanoid
-	local function characterOf(prompt)
-		local p = prompt.Parent
-		for _ = 1, 6 do
-			if not p then return nil end
-			if p:IsA("Model") and p:FindFirstChildOfClass("Humanoid") then return p end
-			p = p.Parent
-		end
-		return nil
-	end
-
-	track(PPS.PromptShown:Connect(function(p)
-		if p.Name == "ReviveP" and p:IsA("ProximityPrompt") then
-			shown[p] = true
-			if cfg.AUTO_REVIVE then poke() end
-		end
-	end))
-	track(PPS.PromptHidden:Connect(function(p)
-		if p.Name == "ReviveP" then shown[p] = nil end
-	end))
-
-	-- can YOU revive right now? true + your character, or false + the reason
-	local function canAct()
-		local ch = lp.Character
-		if not ch then return false, "no character" end
-		local hum = ch:FindFirstChildOfClass("Humanoid")
-		if not hum or hum.Health <= 0 then return false, "you are dead" end
-		if ch:GetAttribute("Downed") == true then return false, "you are downed" end
-		local cs = lp:GetAttribute("CombatState")
-		if cs ~= nil and cs ~= "Alive" then return false, "CombatState = " .. tostring(cs) end
-		if lp:GetAttribute("Zone") ~= "Arena" and lp:GetAttribute("InArena") ~= true then
-			return false, "not in the arena"
-		end
-		if door.walking then return false, "Door Position is walking you" end
-		return true, ch
-	end
-
-	-- someone else is already reviving that character (or it is the paid Robux flow): hands off
-	local function takenByOther(ch)
-		local rid = tonumber(ch:GetAttribute("ReviverUserId")) or 0
-		if rid ~= 0 and rid ~= lp.UserId and Players:GetPlayerByUserId(rid) ~= nil then return true end
-		return ch:GetAttribute("ReviveOffer") == true
-	end
-
-	-- the downed character this prompt belongs to, if you may revive it right now
-	local function targetOf(prompt)
-		if not prompt.Parent or not prompt.Enabled then return nil end
-		local ch = characterOf(prompt)
-		if not ch or ch == lp.Character then return nil end
-		if ch:GetAttribute("Downed") ~= true then return nil end
-		if takenByOther(ch) then return nil end
-		return ch
-	end
-
-	-- nearest usable shown prompt (and its character), or nil
-	local function pick(myHrp, now)
-		local bestP, bestCh, bestD
-		for p in pairs(shown) do
-			if p.Parent and (rest[p] or 0) <= now then
-				local ch = targetOf(p)
-				local hrp = ch and ch:FindFirstChild("HumanoidRootPart")
-				if hrp then
-					local d = (hrp.Position - myHrp.Position).Magnitude
-					if not bestD or d < bestD then bestP, bestCh, bestD = p, ch, d end
-				end
-			end
-		end
-		return bestP, bestCh
-	end
-
-	-- DEBUG ONLY: why every prompt the game shows you is being skipped right now
-	local function skipReasons(now)
-		local out = {}
-		for p in pairs(shown) do
-			if p.Parent and #out < 3 then
-				local ch = characterOf(p)
-				local r
-				if (rest[p] or 0) > now then r = "resting after a failed hold"
-				elseif not p.Enabled then r = "prompt disabled"
-				elseif not ch then r = "no character found"
-				elseif ch == lp.Character then r = "own prompt"
-				elseif ch:GetAttribute("Downed") ~= true then r = "Downed=" .. tostring(ch:GetAttribute("Downed"))
-				elseif takenByOther(ch) then
-					r = string.format("taken (ReviverUserId=%s, ReviveOffer=%s)", tostring(ch:GetAttribute("ReviverUserId")), tostring(ch:GetAttribute("ReviveOffer")))
-				elseif not ch:FindFirstChild("HumanoidRootPart") then r = "no HumanoidRootPart"
-				else r = "usable (should have been picked)" end
-				out[#out + 1] = (ch and ch.Name or "?") .. ": " .. r
-			end
-		end
-		return #out > 0 and table.concat(out, "; ") or "none"
-	end
-
-	-- the game hides the prompt a split second BEFORE Downed clears: give it a short window
-	local function upAfterHide(ch)
-		local t = os.clock() + HIDE_GRACE
-		while alive and os.clock() < t do
-			if not ch.Parent then return false end
-			if ch:GetAttribute("Downed") ~= true then return true end
-			task.wait(0.05)
-		end
-		return false
-	end
-
-	-- holds the prompt like a finger; true once the teammate is back up
-	local function hold(prompt, ch)
-		local dur = tonumber(prompt.HoldDuration) or 0
-		local started = os.clock()
-		local deadline = started + dur + GRACE
-		local revived, neutral, why = false, false, nil
-		local presses, lastPress, maxProg = 0, started, 0
-		revive.casts = 0 -- Auto Ability counts casts that happen during this hold (debug correlation)
-		revive.active, revive.prompt = true, prompt
-		pcall(prompt.InputHoldBegin, prompt)
-		rdbg("holding the prompt on %s (%.1fs)", ch.Name, dur)
-		while alive and cfg.AUTO_REVIVE and os.clock() < deadline do
-			-- checked FIRST: a revive can finish before the prompt's full HoldDuration, and the prompt vanishes with it
-			if ch:GetAttribute("Downed") ~= true then revived = true break end
-			if not prompt.Parent or not ch.Parent or not shown[prompt] then
-				-- prompt gone: if the hold was nearly done it is the revive finishing, so wait briefly for Downed to clear;
-				-- otherwise you left range / the game cancelled it (not a failed hold)
-				local hideAt = os.clock() - started
-				if ch.Parent and hideAt >= dur - 0.5 and upAfterHide(ch) then revived = true
-				else
-					neutral = true
-					if cfg.DEBUG then
-						why = string.format("hid after %.2fs of a %.1fs hold; teammate in game: %s; Downed=%s; waited %.2fs more",
-							hideAt, dur, tostring(ch.Parent ~= nil), tostring(ch:GetAttribute("Downed")), (os.clock() - started) - hideAt)
-					end
-				end
-				break
-			end
-			local okAct, whyNot = canAct()
-			if not okAct then neutral = true why = "you can't act: " .. tostring(whyNot) break end -- your state changed: release, not a failed hold
-			if takenByOther(ch) then neutral = true why = "someone else took over" break end -- release cleanly, not a failed hold
-			-- the server never started counting this hold (ReviveProgress stuck at 0): release and press again
-			local prog = tonumber(ch:GetAttribute("ReviveProgress")) or 0
-			if prog > maxProg then maxProg = prog end
-			if prog > 0 then
-				progressSeen = true
-			elseif progressSeen and maxProg <= 0 and presses < MAX_REPRESS and os.clock() - lastPress >= STALL then
-				presses = presses + 1
-				pcall(prompt.InputHoldEnd, prompt)
-				task.wait(0.1)
-				if prompt.Parent and shown[prompt] then pcall(prompt.InputHoldBegin, prompt) end
-				lastPress = os.clock()
-				rdbg("no ReviveProgress after %.1fs on %s, pressing again (%d/%d)", STALL, ch.Name, presses, MAX_REPRESS)
-			end
-			task.wait(0.05)
-		end
-		if not revived and not neutral and not why and alive and cfg.AUTO_REVIVE then
-			why = string.format("timed out after %.1fs (hold %.1fs + %.1fs grace), still downed; best ReviveProgress %.2f; re-presses %d; ability casts during hold %d",
-				os.clock() - started, dur, GRACE, maxProg, presses, revive.casts or 0)
-		end
-		if revive.prompt == prompt then
-			pcall(prompt.InputHoldEnd, prompt)
-			revive.prompt = nil
-		end
-		revive.active = false
-		return revived, neutral, why
-	end
-
-	-- one pass; returns how long to sleep before the next one
-	local function step()
-		if not cfg.AUTO_REVIVE then
-			lastMsg = nil
-			return OFF_SLEEP
-		end
-		local can, ch = canAct()
-		if not can then
-			rdbg("waiting: %s", ch)
-			return idleWait()
-		end
-		local myHrp = ch:FindFirstChild("HumanoidRootPart")
-		if not myHrp then return idleWait() end
-		local prompt, target = pick(myHrp, os.clock())
-		if not prompt then
-			if cfg.DEBUG and next(shown) ~= nil then
-				rdbg("prompt visible but skipped: %s", skipReasons(os.clock()))
-			else
-				rdbg("no downed teammate in reach")
-			end
-			return idleWait()
-		end
-		local revived, neutral, why = hold(prompt, target)
-		if revived then
-			fails[prompt], rest[prompt] = nil, nil
-			rdbg("%s is back up", target.Name)
-		elseif neutral then
-			-- released (prompt hid / you can't act / someone else took over): no failure counted, no rest, retry when possible
-			rdbg("hold on %s released, will retry (%s)", target.Name, tostring(why or "-"))
-		elseif alive and cfg.AUTO_REVIVE then
-			local n = (fails[prompt] or 0) + 1
-			if n >= MAX_TRIES then
-				fails[prompt] = nil
-				rest[prompt] = os.clock() + REST_LONG
-			else
-				fails[prompt] = n
-				rest[prompt] = os.clock() + REST_FAIL
-			end
-			rdbg("hold on %s did not finish (%d/%d): %s", target.Name, n, MAX_TRIES, tostring(why or "unknown"))
-		end
-		return 0.1
-	end
-
-	revive.thread = task.spawn(function()
-		while alive do
-			local ok, wait = pcall(step)
-			if not ok then
-				-- never leave a prompt held or the other features paused after an error
-				if revive.prompt then pcall(revive.prompt.InputHoldEnd, revive.prompt) revive.prompt = nil end
-				revive.active = false
-				rdbg("error: %s", tostring(wait))
-				wait = 1
-			end
-			if not alive then break end
-			rsleep(wait)
-		end
-	end)
 end
 
 -- ============ Position Lock logic ============
@@ -1503,6 +1202,235 @@ do
 	end
 end
 
+-- ============ Auto Revive logic ============
+-- Built from your decompiled ReviveController: every downed player's character carries a
+-- ProximityPrompt named "ReviveP", and the game's own touch controls revive by calling
+-- prompt:InputHoldBegin() on press and prompt:InputHoldEnd() on release. This does the same, nothing else:
+--   * it only acts on a "ReviveP" prompt the game has actually SHOWN to you (ProximityPromptService
+--     PromptShown / PromptHidden), so range, line of sight and "nearest one only" are the game's decisions;
+--   * it holds for the prompt's real HoldDuration, then lets go (progress bar and sounds work as usual);
+--   * it skips anyone a teammate is already reviving (ReviverUserId), the paid "rise again" offer
+--     (ReviveOffer) and anyone who is not Downed. It NEVER touches the ReviveOffer remotes: those spend Robux;
+--   * retries are bounded like the game's own helper (ConfigReviveS1.Watch): 2 tries, then rest 8s on that player;
+--   * it does not walk: stand near (Lock Position pairs well; downed allies crawl to you).
+-- Cost: 4 event connections and ONE thread while ON; the thread wakes twice a second, and ten times a
+-- second only while it is actually holding. Prompts that were already showing when you switch it ON are
+-- picked up as soon as the game shows them again. Switching OFF releases the hold and disconnects everything.
+-- Long-run safety nets: every pass runs under pcall (an error releases the hold, un-pauses Kill Aura / Auto Dash
+-- and the loop carries on); switching ON again replaces a dead thread and drops leftover connections instead of
+-- stacking them; the "player is holding" flag expires on its own; a reviver who left the server no longer blocks.
+local applyRevive
+do
+	local PPS = game:GetService("ProximityPromptService")
+	local PROMPT_NAME = "ReviveP"
+	local TRIES, REST = 2, 8  -- the game's own numbers
+	local EVERY = 0.8         -- pause after a failed try (the game's Watch.Every)
+	local GRACE = 0.3         -- seconds past HoldDuration before letting go
+	local NO_START = 1.5      -- the server must register our hold (ReviverUserId = you) within this long
+	local TICK = 0.1
+	local SWEEP = 0.5
+	local USER_HOLD_MAX = 8   -- a real hold never lasts this long: a missed "hold ended" event can't lock Auto Revive out for good
+
+	local shown = setmetatable({}, { __mode = "k" }) -- ReviveP prompts the game is showing you right now
+	local tried = setmetatable({}, { __mode = "k" }) -- [downed character] = { n = failed tries, rest = until }
+
+	local function rdbg(fmt, ...)
+		if cfg.DEBUG then print("[Revive] " .. string.format(fmt, ...)) end
+	end
+
+	-- same lookup the game uses: the character model a prompt belongs to
+	local function ownerOf(p)
+		local m = p.Parent
+		for _ = 1, 6 do
+			if not m then return nil end
+			if m:IsA("Model") and m:FindFirstChildOfClass("Humanoid") then return m end
+			m = m.Parent
+		end
+	end
+
+	local function meReady()
+		local ch = lp.Character
+		if not ch or ch:GetAttribute("Downed") == true then return false end
+		local hum = ch:FindFirstChildOfClass("Humanoid")
+		return hum ~= nil and hum.Health > 0 and lp:GetAttribute("Zone") == "Arena"
+			and lp:GetAttribute("CombatState") == "Alive"
+	end
+
+	-- is that user id somebody who is still in this server? (a reviver who left must not block a teammate for good)
+	local function inGame(uid)
+		return Players:GetPlayerByUserId(uid) ~= nil
+	end
+
+	local function targetOk(owner, p)
+		if not owner or owner == lp.Character then return false end
+		if owner:GetAttribute("Downed") ~= true then return false end
+		if owner:GetAttribute("ReviveOffer") == true then return false end
+		local rid = tonumber(owner:GetAttribute("ReviverUserId")) or 0
+		if rid ~= 0 and rid ~= lp.UserId and inGame(rid) then return false end -- a teammate is already on it
+		return p.Enabled
+	end
+
+	-- nearest eligible prompt the game is showing (nil = nothing to do)
+	local function pick()
+		if door.walking or not meReady() then return nil end
+		local uh = revive.userHold -- os.clock() when the PLAYER started holding a revive prompt, or false
+		if uh then
+			if type(uh) == "number" and os.clock() - uh < USER_HOLD_MAX then return nil end -- stay out of the way
+			revive.userHold = false -- stale: the "hold ended" event never came
+		end
+		local hrp = lp.Character and lp.Character:FindFirstChild("HumanoidRootPart")
+		if not hrp then return nil end
+		local best, bestD
+		local now = os.clock()
+		for p in pairs(shown) do
+			if not p.Parent then
+				shown[p] = nil
+			else
+				local owner = ownerOf(p)
+				local rec = owner and tried[owner]
+				if targetOk(owner, p) and not (rec and rec.rest > now) then
+					local part = p.Parent:IsA("BasePart") and p.Parent or owner:FindFirstChild("HumanoidRootPart")
+					local d = part and (part.Position - hrp.Position).Magnitude or math.huge
+					if not bestD or d < bestD then best, bestD = p, d end
+				end
+			end
+		end
+		return best
+	end
+
+	-- hold one prompt like a player would; returns true if the teammate got up
+	local function holdOn(p)
+		local owner = ownerOf(p)
+		if not owner then shown[p] = nil return true end
+		local rec = tried[owner]
+		if not rec then
+			rec = { n = 0, rest = 0 }
+			tried[owner] = rec
+		end
+		local dur = math.max(0, p.HoldDuration)
+		revive.current = p
+		door.reviving = true -- Kill Aura and Auto Dash stand down while we hold
+		rdbg("holding the revive prompt on %s for %.1fs", owner.Name, dur)
+
+		local t0 = os.clock()
+		local revived, registered = false, false
+		if pcall(function() p:InputHoldBegin() end) then
+			while alive and cfg.AUTO_REVIVE do
+				task.wait(TICK)
+				local dt = os.clock() - t0
+				if not p.Parent or not shown[p] or not meReady() then break end
+				if owner:GetAttribute("Downed") ~= true then revived = true break end
+				local rid = tonumber(owner:GetAttribute("ReviverUserId")) or 0
+				if rid == lp.UserId then
+					registered = true
+				elseif rid ~= 0 and inGame(rid) then
+					break -- a teammate took over
+				end
+				if not registered and dt >= NO_START then break end -- the server never registered our hold
+				if dt >= dur + GRACE then break end
+			end
+		end
+		pcall(function() p:InputHoldEnd() end)
+
+		if not revived then -- give the server a moment to flip Downed
+			local t1 = os.clock()
+			while os.clock() - t1 < 0.6 and owner:GetAttribute("Downed") == true do task.wait(TICK) end
+			revived = owner:GetAttribute("Downed") ~= true
+		end
+		revive.current = nil
+		door.reviving = false
+		if revived then
+			rec.n = 0
+			rdbg("revived %s", owner.Name)
+		else
+			rec.n += 1
+			if rec.n >= TRIES then
+				rec.n, rec.rest = 0, os.clock() + REST
+				rdbg("%s did not get up after %d tries: resting %ds on them", owner.Name, TRIES, REST)
+			else
+				rdbg("try %d/%d on %s did not finish", rec.n, TRIES, owner.Name)
+			end
+		end
+		return revived
+	end
+
+	-- one pass; returns how long to wait before the next one
+	local function step()
+		local p = next(shown) ~= nil and pick() or nil
+		if p then
+			return holdOn(p) and 0.2 or EVERY
+		end
+		return SWEEP
+	end
+
+	local function loop()
+		while alive and cfg.AUTO_REVIVE do
+			local ok, wait = pcall(step)
+			if not ok then
+				-- an error must never leave a prompt held or Kill Aura / Auto Dash paused, and must not end the thread
+				local cur = revive.current
+				if cur then pcall(function() cur:InputHoldEnd() end) end
+				revive.current = nil
+				door.reviving = false
+				rdbg("error: %s", tostring(wait))
+				wait = 1
+			end
+			task.wait(type(wait) == "number" and wait or SWEEP)
+		end
+	end
+
+	-- release the hold, drop the connections, forget everything
+	revive.cancel = function()
+		if revive.conns then
+			for _, c in ipairs(revive.conns) do c:Disconnect() end
+			revive.conns = nil
+		end
+		if revive.current then
+			local p = revive.current
+			pcall(function() p:InputHoldEnd() end)
+			revive.current = nil
+		end
+		table.clear(shown)
+		revive.userHold = false
+		door.reviving = false
+	end
+
+	-- idempotent and self-healing: never a second live thread, never a second set of connections;
+	-- a thread that died is replaced (instead of blocking the toggle for good) and leftovers are dropped first
+	applyRevive = function()
+		if cfg.AUTO_REVIVE and alive then
+			local th = revive.thread
+			if th and coroutine.status(th) ~= "dead" then return end
+			revive.thread = nil
+			revive.cancel() -- old connections, a held prompt, door.reviving: all cleared before starting fresh
+			revive.conns = {
+				PPS.PromptShown:Connect(function(p)
+					if p.Name == PROMPT_NAME then shown[p] = true end
+				end),
+				PPS.PromptHidden:Connect(function(p) shown[p] = nil end),
+				-- a hold the PLAYER started (not us): stay out of the way (the flag expires by itself, see pick)
+				PPS.PromptButtonHoldBegan:Connect(function(p)
+					if p.Name == PROMPT_NAME and revive.current ~= p then revive.userHold = os.clock() end
+				end),
+				PPS.PromptButtonHoldEnded:Connect(function(p)
+					if p.Name == PROMPT_NAME and revive.current ~= p then revive.userHold = false end
+				end),
+			}
+			revive.thread = task.spawn(function()
+				loop()
+				if revive.thread == coroutine.running() then revive.thread = nil end
+			end)
+			if revive.thread and coroutine.status(revive.thread) == "dead" then revive.thread = nil end
+		else
+			if revive.thread then
+				pcall(task.cancel, revive.thread)
+				revive.thread = nil
+			end
+			revive.cancel()
+		end
+	end
+end
+
 -- ============ GUI ============
 local BG      = Color3.fromRGB(18, 18, 24)
 local ROW     = Color3.fromRGB(28, 28, 38)
@@ -1642,7 +1570,7 @@ iconStroke.Color = OFFCOL
 
 -- icon ring is green when Auto Ability or Kill Aura is on
 local function updateIcon()
-	iconStroke.Color = (cfg.ENABLED or cfg.KILL_AURA or cfg.AUTO_REVIVE) and ACCENT or OFFCOL
+	iconStroke.Color = (cfg.ENABLED or cfg.KILL_AURA) and ACCENT or OFFCOL
 end
 
 -- one shared drag system (window + icon + sliders), one pair of connections total
@@ -1933,11 +1861,8 @@ makeToggle(combatPage, "Auto Dash", "AUTO_DASH", applyDash)
 makeToggle(combatPage, "Double dash", "DASH_DOUBLE")
 makeToggle(combatPage, "Dash only in arena", "DASH_ARENA")
 makeNote(combatPage, "Calls the game's own dash the moment a charge is ready, so effects and the cooldown bar work like a real tap and no auto-clicker is needed. Double dash = also use the second charge. Falls back to sending the dash remote if the game's dash can't be used. Pairs well with Lock Position. Debug prints shows each dash.", 100)
-makeToggle(combatPage, "Auto Revive", "AUTO_REVIVE", function()
-	updateIcon()
-	if revive.wakeNow then revive.wakeNow() end
-end)
-makeNote(combatPage, "Holds the revive prompt on the nearest downed teammate in reach, like a finger would, until they are up. Skips anyone already being revived and the paid Robux revive. Kill Aura and Auto Dash pause while it holds.", 80)
+makeToggle(combatPage, "Auto Revive", "AUTO_REVIVE", applyRevive)
+makeNote(combatPage, "Revives a downed teammate by holding the game's own revive prompt for its real duration, only while the game is showing you that prompt (so only when you are close enough; it does not walk). Skips anyone a teammate is already reviving and the paid Robux offer, and never touches any purchase. Kill Aura and Auto Dash pause while it holds. Debug prints shows each attempt.", 104)
 
 -- Misc tab
 makeToggle(miscPage, "Anti-AFK", "ANTI_AFK", applyAntiAfk)
@@ -2540,3 +2465,4 @@ applyDash()      -- resumes Auto Dash if it was saved ON
 door.startup = true
 applyDoor()      -- if Door Position was saved ON: ONE walk to the door (never again unless re-toggled)
 door.startup = nil
+applyRevive()    -- resumes Auto Revive if it was saved ON
