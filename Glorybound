@@ -51,6 +51,7 @@ local cfg = {
 	KILL_AURA = false,
 	AURA_MELEE = 13,     -- studs
 	AURA_ARCHER = 80,    -- studs (used when your Kit attribute is "Archer")
+	AURA_NO_FACE = false, -- swings still aim at the enemy, but the character is never turned toward it
 	-- Auto Boon
 	BOON_ENABLED = false,
 	BOON_BUILD = "Smart",
@@ -82,7 +83,7 @@ local LIMITS = {
 }
 local SAVE_KEYS = {
 	"ENABLED", "MODE", "REQUIRE_ARENA", "RANGE", "MARGIN",
-	"KILL_AURA", "AURA_MELEE", "AURA_ARCHER", "ANTI_AFK", "DEBUG",
+	"KILL_AURA", "AURA_MELEE", "AURA_ARCHER", "AURA_NO_FACE", "ANTI_AFK", "DEBUG",
 	"BOON_ENABLED", "BOON_BUILD", "BOON_INSTANT", "BOON_LEGENDARY", "BOON_PRIORITY",
 	"LOCK_SIZE", "AUTO_DASH", "DASH_DOUBLE", "DASH_ARENA",
 	"DOOR", "DOOR_LOCK", "DOOR_X", "DOOR_Y", "DOOR_Z", "AUTO_REVIVE",
@@ -228,6 +229,7 @@ if saved then
 	cfg.KILL_AURA = saved.KILL_AURA == true
 	cfg.AURA_MELEE = clampNum(saved.AURA_MELEE, LIMITS.AURA_MELEE, cfg.AURA_MELEE)
 	cfg.AURA_ARCHER = clampNum(saved.AURA_ARCHER, LIMITS.AURA_ARCHER, cfg.AURA_ARCHER)
+	cfg.AURA_NO_FACE = saved.AURA_NO_FACE == true
 	cfg.LOCK_SIZE = clampNum(saved.LOCK_SIZE, LIMITS.LOCK_SIZE, cfg.LOCK_SIZE)
 	cfg.AUTO_REVIVE = saved.AUTO_REVIVE == true
 	cfg.DOOR = saved.DOOR == true
@@ -456,6 +458,10 @@ local function leadAim(target, origin)
 end
 
 local function auraTick()
+	local now = os.clock()
+	-- Don't face target: with no facing there is nothing to do between swings, so skip all per-frame work
+	-- (enemy lookup, downed-teammate scan, aim math) until the next swing is due
+	if cfg.AURA_NO_FACE and now < nextSwing then return end
 	if door.walking or door.reviving then -- Door Position / Auto Revive have priority: no facing / swings
 		whyAura(door.reviving and "paused: Auto Revive is holding a revive prompt"
 			or "paused: Door Position is walking you to the door")
@@ -467,7 +473,6 @@ local function auraTick()
 	local hrp = ch:FindFirstChild("HumanoidRootPart")
 	if not hrp then return end
 
-	local now = os.clock()
 	if not attackRemote then
 		if now < nextSwing then return end
 		attackRemote = remotes:FindFirstChild("Attack")
@@ -506,8 +511,9 @@ local function auraTick()
 	local toAim = aim - origin
 	if toAim.Magnitude < 0.001 then return end
 
-	-- face the target EVERY frame (smooth, like the reference script)
-	if Vector3.new(toAim.X, 0, toAim.Z).Magnitude > 0.01 then
+	-- face the target EVERY frame (smooth, like the reference script), unless "Don't face target" is on.
+	-- The swing below still sends the direction to the enemy either way.
+	if not cfg.AURA_NO_FACE and Vector3.new(toAim.X, 0, toAim.Z).Magnitude > 0.01 then
 		hrp.CFrame = CFrame.lookAt(origin, Vector3.new(aim.X, origin.Y, aim.Z))
 	end
 
@@ -1854,9 +1860,11 @@ makeToggle(combatPage, "Kill Aura", "KILL_AURA", function()
 	applyKillAura()
 	updateIcon()
 end)
+-- no callback on purpose: the aura reads this flag live every frame, so there is nothing to start, stop or clean up
+makeToggle(combatPage, "Don't face target", "AURA_NO_FACE")
 makeSlider(combatPage, "Melee range", "AURA_MELEE", "%d")
 makeSlider(combatPage, "Archer range", "AURA_ARCHER", "%d")
-makeNote(combatPage, "Swings at the nearest enemy, 10 times a second. Pauses while a downed teammate is within 15 studs, and outside the arena.", 52)
+makeNote(combatPage, "Swings at the nearest enemy, 10 times a second. Pauses while a downed teammate is within 15 studs, and outside the arena. Don't face target: swings still go toward the enemy, but your character is not turned to it (Auto Ability casts the way you face).", 80)
 makeToggle(combatPage, "Auto Dash", "AUTO_DASH", applyDash)
 makeToggle(combatPage, "Double dash", "DASH_DOUBLE")
 makeToggle(combatPage, "Dash only in arena", "DASH_ARENA")
