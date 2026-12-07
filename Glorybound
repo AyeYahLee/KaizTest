@@ -70,6 +70,7 @@ local cfg = {
 	LOCK_SIZE = 1.0,     -- half-width of the lock box in studs (the box never gets smaller than your body needs)
 	DOOR = false,        -- Door Position enabled: SAVED, so it walks to the door once on the next start
 	DOOR_LOCK = false,   -- turn Lock Position on after a finished door walk
+	DOOR_RETURN = true,  -- while DOOR is on: walk back to the door after a respawn / when you end up far from it
 	-- DOOR_X / DOOR_Y / DOOR_Z: the saved door spot (your feet), set with "Set door here" and saved
 	DEBUG = false,
 }
@@ -86,7 +87,7 @@ local SAVE_KEYS = {
 	"KILL_AURA", "AURA_MELEE", "AURA_ARCHER", "AURA_NO_FACE", "ANTI_AFK", "DEBUG",
 	"BOON_ENABLED", "BOON_BUILD", "BOON_INSTANT", "BOON_LEGENDARY", "BOON_PRIORITY",
 	"LOCK_SIZE", "AUTO_DASH", "DASH_DOUBLE", "DASH_ARENA",
-	"DOOR", "DOOR_LOCK", "DOOR_X", "DOOR_Y", "DOOR_Z", "AUTO_REVIVE",
+	"DOOR", "DOOR_LOCK", "DOOR_RETURN", "DOOR_X", "DOOR_Y", "DOOR_Z", "AUTO_REVIVE",
 }
 
 -- Auto Ability timing
@@ -126,6 +127,8 @@ local boonConns = {}
 local lock = {}
 -- Door Position state, also one table: thread | walking (Kill Aura / Auto Dash pause while true) | blocked (route
 -- listener) | startup | lockedByDoor | cancel() refresh() refreshLock() saveHere() setCoords() parse() setStatus()
+-- Return to door: watch (its one thread) | relock, relockByDoor (Lock Position taken off for a return walk) |
+-- endAt, endOk (when / how the last walk ended) | applyWatch()
 local door = {}
 -- Auto Revive state: thread | conns | current (prompt being held) | userHold | cancel()
 -- (door.reviving is set while it holds a prompt: Kill Aura and Auto Dash pause too)
@@ -194,6 +197,7 @@ local function stop()
 	table.clear(boonConns)
 	unlock()
 	if door.thread then pcall(task.cancel, door.thread) door.thread = nil end
+	if door.watch then pcall(task.cancel, door.watch) door.watch = nil end
 	if door.cancel then pcall(door.cancel) end
 	if revive.thread then pcall(task.cancel, revive.thread) revive.thread = nil end
 	if revive.cancel then pcall(revive.cancel) end
@@ -234,6 +238,7 @@ if saved then
 	cfg.AUTO_REVIVE = saved.AUTO_REVIVE == true
 	cfg.DOOR = saved.DOOR == true
 	cfg.DOOR_LOCK = saved.DOOR_LOCK == true
+	if type(saved.DOOR_RETURN) == "boolean" then cfg.DOOR_RETURN = saved.DOOR_RETURN end
 	if isNum(saved.DOOR_X) and isNum(saved.DOOR_Y) and isNum(saved.DOOR_Z) then
 		cfg.DOOR_X, cfg.DOOR_Y, cfg.DOOR_Z = saved.DOOR_X, saved.DOOR_Y, saved.DOOR_Z
 	end
@@ -878,11 +883,15 @@ end
 -- PathfindingService route. Collision stays on, so every wall and obstacle is respected (no
 -- teleport, no tween, no noclip), and WalkSpeed is never touched.
 --
--- Lifecycle (one thread, only while a walk is in progress):
---   * toggle ON (or saved ON when the script starts) -> ONE walk to the door. When it finishes the
---     thread ends: nothing polls, nothing chases you. The toggle simply stays ON as "enabled".
---   * displaced / respawned afterwards -> nothing happens until you toggle it OFF and ON again.
---   * toggle OFF / unload -> the thread is cancelled and the Humanoid is told to stand still at once.
+-- Lifecycle (one walk thread, only while a walk is in progress):
+--   * toggle ON (or saved ON when the script starts) -> a walk to the door. When it finishes the
+--     thread ends. The toggle simply stays ON as "enabled".
+--   * Return to door (default ON) adds ONE light watcher thread, alive only while Door Position and
+--     Return to door are both ON. Once a second it checks (a few attribute reads, one distance compare)
+--     whether you respawned or stayed far from the saved spot, and if so starts this same walk again.
+--     Lock Position is taken off for that walk (its walls would block you) and put back afterwards.
+--     Every part is bounded: see RETURN_* below. Turn Return to door OFF for the old one-walk behaviour.
+--   * toggle OFF / unload -> the threads are cancelled and the Humanoid is told to stand still at once.
 -- While the walk is active door.walking is true: Kill Aura (it rewrites your CFrame every frame to
 -- face enemies) and Auto Dash stand down, then resume by themselves the moment the walk ends.
 -- Cost while walking: 10 checks a second. A route is computed once, and again only when you are
@@ -954,10 +963,25 @@ do
 		scheduleSave()
 	end
 
+	-- a return walk had to take Lock Position off (its walls would block the walk): put it back, at the
+	-- door after a finished walk, where you stand after a failed one. Safe to call any time (no-op otherwise).
+	local function giveLockBack()
+		if not door.relock then return end
+		door.relock = nil
+		if alive and not cfg.LOCK then
+			cfg.LOCK = true
+			door.lockedByDoor = door.relockByDoor
+			applyLock()
+			if door.refreshLock then door.refreshLock() end
+		end
+	end
+
 	-- the walk is over. The toggle is left as it is (ON = "enabled"); nothing keeps running.
 	local function conclude(ok, msg)
 		halt()
 		status(msg)
+		door.endAt, door.endOk = os.clock(), ok -- read by the return watcher (cooldown / failure count)
+		giveLockBack()
 		if ok and cfg.DOOR_LOCK and not cfg.LOCK then
 			-- only reached after a genuinely finished walk, never while moving or after a failed route
 			cfg.LOCK = true
@@ -1170,6 +1194,86 @@ do
 		end
 	end
 
+	---------------------------------------------------------------- return to the door
+	-- A respawn (or being carried away) does not make the lock / Kill Aura / dashes stay where you landed:
+	-- the watcher below notices and starts the SAME walk again. Every part is bounded.
+	local RETURN_DIST = 12       -- horizontal studs from the saved spot that count as "away"
+	local RETURN_DIST2 = RETURN_DIST * RETURN_DIST
+	local WATCH_EVERY = 1        -- seconds between checks
+	local AWAY_CONFIRM = 2       -- checks in a row (~2 s) one character must stay away: knockback and dashes don't count
+	local RETURN_GAP = 3         -- minimum seconds between the end of a walk and the next return
+	local RETURN_COOLDOWN = 10   -- the same, after a walk that failed
+	local RETURN_MAX_FAILS = 3   -- failed walks in a row for one character before it stops trying (a respawn starts fresh)
+
+	local away, fails, lastChar, fresh, seenEnd = 0, 0, nil, false, nil
+
+	-- Lock Position's walls would block the walk, so take the lock off first;
+	-- conclude() (or the OFF branch of applyDoor) puts it back
+	local function startReturn(dist)
+		if door.thread or not (cfg.DOOR and alive) then return end
+		dbg("returning to the door (%.0f studs away)", dist)
+		if cfg.LOCK then
+			door.relock, door.relockByDoor = true, door.lockedByDoor
+			cfg.LOCK = false
+			door.lockedByDoor = false
+			applyLock()
+			if door.refreshLock then door.refreshLock() end
+		end
+		door.startup = true -- a fresh spawn is still being moved into place: let it settle first, like on start
+		applyDoor()
+		door.startup = nil
+		if not door.thread then giveLockBack() end -- the walk did not (or no longer) run: lock back right away
+	end
+
+	-- one check: a few attribute reads and one distance compare, no allocations
+	local function watchStep()
+		local e = door.endAt
+		if e ~= seenEnd then -- a walk has finished since the last check
+			seenEnd = e
+			if door.endOk then fails = 0 else fails += 1 end
+		end
+		if door.thread then away = 0 return end -- a walk is already running
+		local ch, hrp = charParts()
+		if not ch then away = 0 return end -- dead / respawning: look again next time
+		if ch ~= lastChar then lastChar, fails, away, fresh = ch, 0, 0, true end -- a new character starts fresh
+		if door.reviving or ch:GetAttribute("Downed") == true or lp:GetAttribute("InArena") ~= true then
+			away = 0 return -- holding a revive prompt / downed / not in the arena: not now
+		end
+		if not (isNum(cfg.DOOR_X) and isNum(cfg.DOOR_Y) and isNum(cfg.DOOR_Z)) then return end
+		local p = hrp.Position
+		local dx, dz = p.X - cfg.DOOR_X, p.Z - cfg.DOOR_Z
+		local d2 = dx * dx + dz * dz
+		if d2 <= RETURN_DIST2 then away, fails, fresh = 0, 0, false return end -- at the door
+		away += 1
+		if away < AWAY_CONFIRM and not fresh then return end -- a new character goes at once, the others must stay away
+		if fails >= RETURN_MAX_FAILS then return end -- gave up on this character
+		if os.clock() - (door.endAt or 0) < (door.endOk == false and RETURN_COOLDOWN or RETURN_GAP) then return end
+		away, fresh = 0, false
+		startReturn(math.sqrt(d2))
+	end
+
+	-- idempotent: never a second watcher thread; exists only while Door Position and Return to door are both ON
+	local function applyWatch()
+		if cfg.DOOR and cfg.DOOR_RETURN and alive then
+			local th = door.watch
+			if th and coroutine.status(th) ~= "dead" then return end
+			away, fails, lastChar, fresh, seenEnd = 0, 0, nil, false, door.endAt -- walks from before don't count
+			door.watch = task.spawn(function()
+				while alive and cfg.DOOR and cfg.DOOR_RETURN do
+					task.wait(WATCH_EVERY) -- waits FIRST, so spawn() returns and door.watch is set before any check runs
+					if not (alive and cfg.DOOR and cfg.DOOR_RETURN) then break end
+					local ok, err = pcall(watchStep)
+					if not ok then dbg("return watch error: %s", tostring(err)) end
+				end
+				if door.watch == coroutine.running() then door.watch = nil end
+			end)
+		elseif door.watch then
+			pcall(task.cancel, door.watch)
+			door.watch = nil
+		end
+	end
+	door.applyWatch = applyWatch
+
 	-- idempotent: never creates a second thread
 	applyDoor = function()
 		if cfg.DOOR and alive then
@@ -1197,13 +1301,16 @@ do
 			end)
 			-- the walk can end before its first yield: don't keep a dead handle
 			if door.thread and coroutine.status(door.thread) == "dead" then door.thread = nil end
+			applyWatch()
 		else
 			if door.thread then
 				pcall(task.cancel, door.thread)
 				door.thread = nil
 				halt()
 			end
+			giveLockBack() -- switched OFF in the middle of a return walk: Lock Position comes back where you stand
 			status("off")
+			applyWatch()
 		end
 	end
 end
@@ -1884,6 +1991,7 @@ makeNote(miscPage, "Lock puts an invisible box around you: dashes still work but
 
 door.refresh = makeToggle(miscPage, "Door Position", "DOOR", applyDoor)
 makeToggle(miscPage, "Lock when it arrives", "DOOR_LOCK")
+makeToggle(miscPage, "Return to door", "DOOR_RETURN", function() door.applyWatch() end)
 
 -- status line (updated only when the walk changes state)
 local doorStatus = newRow(miscPage, 24)
@@ -1966,7 +2074,7 @@ track(doorRow.MouseButton1Click:Connect(function()
 		print("[Door] can't save the door spot right now: no living character")
 	end
 end))
-makeNote(miscPage, "Door Position walks you to the saved spot ONCE (normal walking along a route that respects every wall and obstacle; no teleport, no noclip). It stays ON afterwards but never chases you if you are moved: toggle it off and on to go again. The toggle and the spot are remembered, so after a rejoin it walks to the door once on start. Kill Aura and Auto Dash pause while it walks and resume by themselves. Lock when it arrives turns Lock Position on only after a finished walk.", 150)
+makeNote(miscPage, "Door Position walks you to the saved spot (normal walking along a route that respects every wall and obstacle; no teleport, no noclip). The toggle and the spot are remembered, so after a rejoin it walks to the door on start. Return to door: after a respawn, or when you stay more than 12 studs away for a couple of seconds, it walks back by itself (one check a second, only while Door Position is on). Lock Position is lifted for that walk and put back after it. It tries up to 3 times per respawn. Kill Aura and Auto Dash pause while it walks and resume by themselves. Lock when it arrives turns Lock Position on after a finished walk.", 200)
 
 -- clean everything
 local cleanRow = newRow(miscPage, 36, "TextButton")
