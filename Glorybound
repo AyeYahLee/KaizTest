@@ -1,4 +1,4 @@
--- Glory Bound Tools: Auto Ability + Kill Aura + Auto Dash + Auto Revive + Position Lock + Door Position + Anti-AFK + Auto Boon
+-- Glory Bound Tools: Auto Ability + Auto Attack + Kill Aura + Auto Dash + Auto Revive + Position Lock + Door Position + Anti-AFK + Auto Boon
 -- Tabbed GUI (Ability | Combat | Misc | Boons), floating icon, saved settings, clean unload.
 -- Safe to re-execute: the previous run is fully unloaded first.
 
@@ -47,6 +47,8 @@ local cfg = {
 	REQUIRE_ARENA = false,
 	RANGE = 60,          -- studs (Range Cast mode)
 	MARGIN = 0.03,       -- seconds past AbilityReadyAt (0 = fastest, may get rejected)
+	-- Auto Attack (swings non-stop toward where you face: no enemy search, no target)
+	AUTO_ATTACK = false,
 	-- Kill Aura
 	KILL_AURA = false,
 	AURA_MELEE = 13,     -- studs
@@ -84,7 +86,7 @@ local LIMITS = {
 }
 local SAVE_KEYS = {
 	"ENABLED", "MODE", "REQUIRE_ARENA", "RANGE", "MARGIN",
-	"KILL_AURA", "AURA_MELEE", "AURA_ARCHER", "AURA_NO_FACE", "ANTI_AFK", "DEBUG",
+	"AUTO_ATTACK", "KILL_AURA", "AURA_MELEE", "AURA_ARCHER", "AURA_NO_FACE", "ANTI_AFK", "DEBUG",
 	"BOON_ENABLED", "BOON_BUILD", "BOON_INSTANT", "BOON_LEGENDARY", "BOON_PRIORITY",
 	"LOCK_SIZE", "AUTO_DASH", "DASH_DOUBLE", "DASH_ARENA",
 	"DOOR", "DOOR_LOCK", "DOOR_RETURN", "DOOR_X", "DOOR_Y", "DOOR_Z", "AUTO_REVIVE",
@@ -119,8 +121,9 @@ local AFK_INTERVAL = 60
 local alive = true
 local conns = {}
 local gui, main, icon, wakeNow
-local auraConn, afkThread, idledConn, dashThread
+local auraConn, afkThread, idledConn, dashThread, autoThread
 local boonThread, applyBoon, applyDash
+local abilityThread, watchdogThread -- Auto Ability loop and the watchdog (see the end of the file)
 local boonConns = {}
 -- all Position Lock state lives in ONE table (keeps top-level locals low):
 --   conn | boxed: cage, char, hrp, hum, pos, half | settling: sChar, sPos, sSince
@@ -189,10 +192,12 @@ local function stop()
 	if saveThread then pcall(task.cancel, saveThread) saveThread = nil end
 	if dirty then dirty = false save() end
 	if auraConn then auraConn:Disconnect() auraConn = nil end
+	if autoThread then pcall(task.cancel, autoThread) autoThread = nil end
 	if afkThread then pcall(task.cancel, afkThread) afkThread = nil end
 	if dashThread then pcall(task.cancel, dashThread) dashThread = nil end
 	if idledConn then idledConn:Disconnect() idledConn = nil end
 	if boonThread then pcall(task.cancel, boonThread) boonThread = nil end
+	if watchdogThread then pcall(task.cancel, watchdogThread) watchdogThread = nil end
 	for _, c in ipairs(boonConns) do pcall(function() c:Disconnect() end) end
 	table.clear(boonConns)
 	unlock()
@@ -230,6 +235,7 @@ if saved then
 	cfg.REQUIRE_ARENA = saved.REQUIRE_ARENA == true
 	cfg.RANGE = clampNum(saved.RANGE, LIMITS.RANGE, cfg.RANGE)
 	cfg.MARGIN = clampNum(saved.MARGIN, LIMITS.MARGIN, cfg.MARGIN)
+	cfg.AUTO_ATTACK = saved.AUTO_ATTACK == true
 	cfg.KILL_AURA = saved.KILL_AURA == true
 	cfg.AURA_MELEE = clampNum(saved.AURA_MELEE, LIMITS.AURA_MELEE, cfg.AURA_MELEE)
 	cfg.AURA_ARCHER = clampNum(saved.AURA_ARCHER, LIMITS.AURA_ARCHER, cfg.AURA_ARCHER)
@@ -273,6 +279,18 @@ end
 -- just reports it (debug) and retries once a second, nothing else is affected
 local attackRemote = remotes:FindFirstChild("Attack")
 local releaseRemote = remotes:FindFirstChild("AttackRelease")
+
+-- Remotes / AbilityCast normally never change. If the game ever re-creates them, the handles captured at
+-- load would point at destroyed objects and every cast would silently go nowhere: look them up again.
+-- (the other code reads `remotes` live, so it picks the new folder up too)
+local function refreshRemotes()
+	if not remotes.Parent then
+		remotes = RS:FindFirstChild("Remotes") or remotes
+	end
+	if not remote.Parent then
+		remote = remotes:FindFirstChild("AbilityCast") or remote
+	end
+end
 
 -- ============ Auto Ability logic ============
 local lastReason
@@ -347,6 +365,8 @@ local function tryCast()
 	local flat = Vector3.new(lv.X, 0, lv.Z)
 	if flat.Magnitude < 0.001 then flat = Vector3.new(0, 0, -1) end
 
+	if not remote.Parent then refreshRemotes() end
+	if not remote.Parent then why("Remotes.AbilityCast is gone (looking again)") return false end
 	remote:FireServer(flat.Unit)
 	lastReason = nil
 	why("CAST (%s)", cfg.MODE)
@@ -355,7 +375,7 @@ end
 
 local fails = 0 -- consecutive casts that did not change AbilityReadyAt (rejected?)
 
-task.spawn(function()
+local function abilityLoop()
 	while alive do
 		if not cfg.ENABLED then
 			lastReason = nil
@@ -386,7 +406,8 @@ task.spawn(function()
 			end
 		end
 	end
-end)
+end
+abilityThread = task.spawn(abilityLoop) -- handle kept: the watchdog restarts it if it ever dies
 
 -- ============ Kill Aura logic ============
 -- Runs only while the toggle is on: the RenderStepped connection is created on
@@ -544,7 +565,7 @@ end
 
 local function auraStep()
 	local ok, err = pcall(auraTick)
-	if not ok then whyAura("error: " .. tostring(err)) end
+	if not ok and cfg.DEBUG then whyAura("error: " .. tostring(err)) end -- no string building per frame when debug is off
 end
 
 -- idempotent: safe to call any time, never creates a second connection
@@ -563,6 +584,164 @@ local function applyKillAura()
 	end
 end
 
+-- ============ Auto Attack logic ============
+-- Swings non-stop, like tapping the attack button yourself. It has no enemy search of its own.
+-- NATIVE mode (preferred): calls the game's own CombatController.attack(), the function the ATTACK button uses, so
+-- the swing, combo step, animation and remote arguments are exactly those of a manual tap. The game's own cooldown
+-- timer paces it (CombatController.getCooldowns().attack = seconds until the next swing is allowed): it swings the
+-- moment the game allows it, whatever your class, weapon and skills are, and sends nothing in between. Like a
+-- manual swing it uses the game's soft aim and turns you toward the swing.
+-- FALLBACK mode (CombatController not usable): sends Remotes.Attack toward the way you face every AURA_COOLDOWN
+-- seconds, sharing the swing timer (nextSwing) and counter (attackSeq) with Kill Aura.
+-- ONE task thread exists only while the toggle is ON (no per-frame connection, no listeners, nothing kept between
+-- swings). While Kill Aura has an enemy it does the swinging and Auto Attack stays out of its way.
+local applyAutoAttack
+do
+	local IDLE = 0.25   -- seconds between checks while paused (not in combat, door walk, revive, Kill Aura busy)
+	local READY = 0.005 -- the game's attack timer at or below this counts as "ready"
+	local gen = 0       -- bumped on every start / stop: a loop that is not the newest one exits by itself
+	local lastWhy
+	local native, asked, fails, errs = nil, false, 0, 0
+	local NATIVE_RETRY = 20 -- seconds: while on the Remotes.Attack fallback, the game's own attack is probed again this often
+	local retryNativeAt = 0 -- os.clock() time of the next probe (only used while native is nil)
+
+	local function why(msg)
+		if not cfg.DEBUG or msg == lastWhy then return end
+		lastWhy = msg
+		print("[AA] " .. msg)
+	end
+
+	-- the game's own combat module, or nil if it cannot be used
+	local function nativeApi()
+		local ok, mod = pcall(function()
+			return require(lp.PlayerScripts.Controllers.CombatController)
+		end)
+		if ok and type(mod) == "table" and type(mod.attack) == "function"
+			and type(mod.getCooldowns) == "function" and type(mod.isActive) == "function" then
+			return mod
+		end
+		return nil
+	end
+
+	-- Door Position / Auto Revive have priority, and Kill Aura does the swinging while it has an enemy
+	local function standDown()
+		return door.walking or door.reviving or (auraConn ~= nil and curTarget ~= nil)
+	end
+
+	-- FALLBACK: send Remotes.Attack ourselves toward the way you face. Returns seconds to sleep.
+	local function tickRemote()
+		local now = os.clock()
+		if now < nextSwing then return nextSwing - now end
+		if standDown() then return IDLE end
+		if lp:GetAttribute("InArena") == false then return IDLE end
+		local ch = lp.Character
+		if not ch or ch:GetAttribute("Downed") == true then return IDLE end
+		local hrp = ch:FindFirstChild("HumanoidRootPart")
+		if not hrp then return IDLE end
+
+		-- the remotes are shared with Kill Aura; a destroyed one is looked up again
+		if attackRemote and not attackRemote.Parent then attackRemote = nil end
+		if releaseRemote and not releaseRemote.Parent then releaseRemote = nil end
+		if not attackRemote then
+			attackRemote = remotes:FindFirstChild("Attack")
+			releaseRemote = remotes:FindFirstChild("AttackRelease")
+			if not attackRemote then
+				why("Remotes.Attack not found (retrying every 1s)")
+				return 1
+			end
+		end
+
+		local isArcher = lp:GetAttribute("Kit") == "Archer"
+		if isArcher and not releaseRemote then releaseRemote = remotes:FindFirstChild("AttackRelease") end
+
+		local dir = hrp.CFrame.LookVector
+		nextSwing = now + AURA_COOLDOWN -- set before firing, so a failing remote can never turn into a tight retry loop
+		attackSeq += 1
+		if isArcher then
+			attackRemote:FireServer(attackSeq, dir)
+			if releaseRemote then releaseRemote:FireServer(attackSeq, 0, dir) end
+		else
+			attackRemote:FireServer(attackSeq, dir, false)
+		end
+		return AURA_COOLDOWN
+	end
+
+	-- NATIVE: ask the game for a swing when its own timer says one is allowed. Returns seconds to sleep.
+	local function tickNative()
+		if standDown() or not native.isActive() then -- isActive: the game allows attacking right now (arena, alive...)
+			asked = false
+			return IDLE
+		end
+		local ok, cd = pcall(native.getCooldowns)
+		local left = ok and type(cd) == "table" and tonumber(cd.attack) or nil
+		if not left then error("getCooldowns unreadable") end
+		if left > READY then -- a swing is running: sleep exactly until the game allows the next one
+			asked, fails = false, 0
+			return math.min(left, 2)
+		end
+		if asked then fails += 1 end -- we asked last time and the game still did not start a swing (no tool, stunned...)
+		if fails >= 8 then
+			native = nil
+			retryNativeAt = os.clock() + NATIVE_RETRY
+			why("the game ignored attack() 8 times in a row: using Remotes.Attack, trying the game's attack again in 20s")
+			return tickRemote()
+		end
+		asked = true
+		native.attack()
+		return fails == 0 and 0.05 or math.min(0.1 * 2 ^ fails, 1) -- back off while the game keeps refusing
+	end
+
+	-- idempotent: safe to call any time and to spam-click, never creates a second loop
+	applyAutoAttack = function()
+		if cfg.AUTO_ATTACK and alive then
+			local th = autoThread
+			if th and coroutine.status(th) ~= "dead" then return end -- already running
+			gen += 1
+			local myGen = gen
+			lastWhy = nil
+			autoThread = task.spawn(function()
+				native, asked, fails, errs = nativeApi(), false, 0, 0
+				retryNativeAt = os.clock() + NATIVE_RETRY
+				why(native and "using the game's own attack (CombatController.attack)"
+					or "CombatController not usable: sending Remotes.Attack directly")
+				while alive and cfg.AUTO_ATTACK and gen == myGen do
+					if not native and os.clock() >= retryNativeAt then
+						-- on the fallback: a stun, lag spike or UI lock must not downgrade Auto Attack for the rest of the session
+						retryNativeAt = os.clock() + NATIVE_RETRY
+						native, asked, fails, errs = nativeApi(), false, 0, 0
+						if native then why("retrying the game's own attack (CombatController.attack)") end
+					end
+					local okTick, nextIn = pcall(native and tickNative or tickRemote) -- no closure per iteration
+					if okTick then
+						errs = 0
+					else
+						errs += 1
+						why("error: " .. tostring(nextIn))
+						if native and errs >= 5 then
+							native = nil
+							retryNativeAt = os.clock() + NATIVE_RETRY
+							why("native attack keeps erroring: using Remotes.Attack, trying the game's attack again in 20s")
+						end
+						nextIn = 1
+					end
+					task.wait(math.max(nextIn, 0.03))
+				end
+				if autoThread == coroutine.running() then autoThread = nil end
+			end)
+			-- a loop that ended before its first yield must not leave a dead handle behind
+			if autoThread and coroutine.status(autoThread) == "dead" then autoThread = nil end
+		else
+			gen += 1 -- even if the cancel below ever failed, the old loop exits at its next wake-up
+			if autoThread then
+				pcall(task.cancel, autoThread)
+				autoThread = nil
+			end
+			lastWhy = nil
+			native = nil
+		end
+	end
+end
+
 -- ============ Anti-AFK logic ============
 -- Same method as the AbyssLooper script: a VirtualUser click every
 -- AFK_INTERVAL seconds, far inside the ~20 min kick window. The thread only
@@ -577,7 +756,7 @@ end
 -- idempotent: the timer thread and the Idled hook exist only while the toggle is on
 local function applyAntiAfk()
 	if cfg.ANTI_AFK and alive then
-		if not afkThread then
+		if not afkThread or coroutine.status(afkThread) == "dead" then
 			afkThread = task.spawn(function()
 				while alive do
 					task.wait(AFK_INTERVAL)
@@ -697,7 +876,7 @@ do
 	-- idempotent: never creates a second thread
 	applyDash = function()
 		if cfg.AUTO_DASH and alive then
-			if dashThread then return end
+			if dashThread and coroutine.status(dashThread) ~= "dead" then return end -- a dead handle must not block the toggle
 			dashThread = task.spawn(function()
 				local native = nativeApi()
 				rfails = 0
@@ -1688,9 +1867,9 @@ local iconStroke = Instance.new("UIStroke", icon)
 iconStroke.Thickness = 2.5
 iconStroke.Color = OFFCOL
 
--- icon ring is green when Auto Ability or Kill Aura is on
+-- icon ring is green when Auto Ability, Auto Attack or Kill Aura is on
 local function updateIcon()
-	iconStroke.Color = (cfg.ENABLED or cfg.KILL_AURA) and ACCENT or OFFCOL
+	iconStroke.Color = (cfg.ENABLED or cfg.AUTO_ATTACK or cfg.KILL_AURA) and ACCENT or OFFCOL
 end
 
 -- one shared drag system (window + icon + sliders), one pair of connections total
@@ -1970,6 +2149,11 @@ makeSlider(abilityPage, "Ready margin (s)", "MARGIN", "%.2f")
 makeToggle(abilityPage, "Require arena", "REQUIRE_ARENA")
 
 -- Combat tab
+makeToggle(combatPage, "Auto Attack", "AUTO_ATTACK", function()
+	applyAutoAttack()
+	updateIcon()
+end)
+makeNote(combatPage, "Swings non-stop like tapping attack yourself: it uses the game's own attack and waits for the game's real cooldown, so the speed follows your class, weapon and skills. No enemy search of its own, but like a manual swing it uses the game's soft aim and turns you. Pauses during Door Position walks and Auto Revive holds. With Kill Aura on, Kill Aura swings while it has an enemy.", 104)
 makeToggle(combatPage, "Kill Aura", "KILL_AURA", function()
 	applyKillAura()
 	updateIcon()
@@ -2600,6 +2784,7 @@ end
 -- ============ start ============
 selectTab("Ability")
 updateIcon()
+applyAutoAttack() -- resumes Auto Attack if it was saved ON
 applyKillAura()  -- resumes Kill Aura if it was saved ON
 applyAntiAfk()   -- resumes Anti-AFK if it was saved ON
 applyBoon()      -- resumes Auto Boon if it was saved ON
@@ -2608,3 +2793,87 @@ door.startup = true
 applyDoor()      -- if Door Position was saved ON: ONE walk to the door (never again unless re-toggled)
 door.startup = nil
 applyRevive()    -- resumes Auto Revive if it was saved ON
+
+-- ============ Watchdog ============
+-- For long unattended runs. ONE light thread, one pass every 30 s, nothing per frame:
+--   * a feature that is switched ON but whose thread died (an uncaught error) is started again;
+--   * a stale handle can no longer block its own toggle;
+--   * a "walking" pause flag left behind by a dead door walk is cleared (Attack / Dash / Revive resume);
+--   * the Remotes folder / AbilityCast remote are looked up again if the game ever re-creates them.
+-- Every restart prints one warn() line (first 50 only), so you can see afterwards that something died.
+-- Cancelled by stop() like everything else.
+do
+	local EVERY = 30
+	local restarts = 0
+
+	local function dead(th)
+		return th ~= nil and coroutine.status(th) == "dead"
+	end
+
+	local function note(what)
+		restarts += 1
+		if restarts <= 50 then warn("[GB] watchdog restarted " .. what) end
+	end
+
+	local function pass()
+		-- Auto Ability
+		if dead(abilityThread) then
+			wakeNow = nil -- the dead loop's wake-up handle must never be called
+			abilityThread = task.spawn(abilityLoop)
+			note("Auto Ability")
+		end
+		refreshRemotes()
+
+		-- Auto Attack (applyAutoAttack replaces a dead thread by itself)
+		if cfg.AUTO_ATTACK then
+			if dead(autoThread) then note("Auto Attack") end
+			applyAutoAttack()
+		end
+
+		-- Auto Dash
+		if dead(dashThread) then
+			dashThread = nil
+			if cfg.AUTO_DASH then note("Auto Dash") end
+		end
+		if cfg.AUTO_DASH then applyDash() end
+
+		-- Anti-AFK
+		if dead(afkThread) then
+			afkThread = nil
+			if cfg.ANTI_AFK then note("Anti-AFK") end
+		end
+		if cfg.ANTI_AFK then applyAntiAfk() end
+
+		-- Auto Revive (applyRevive replaces a dead thread by itself)
+		if cfg.AUTO_REVIVE then
+			if dead(revive.thread) then note("Auto Revive") end
+			applyRevive()
+		end
+
+		-- Auto Boon
+		if dead(boonThread) then
+			boonThread = nil
+			if cfg.BOON_ENABLED then note("Auto Boon") end
+		end
+		if cfg.BOON_ENABLED and not boonThread then applyBoon() end
+
+		-- Door Position: a walk thread that died would leave door.walking (the pause flag) stuck on. A walk always has
+		-- its thread, so "walking without a thread" can only be that leftover. The route is not restarted here:
+		-- Return to door starts a new one by itself when you are away from the door.
+		if dead(door.thread) or (door.walking and not door.thread) then
+			door.thread = nil
+			if door.cancel then pcall(door.cancel) end
+			note("Door Position (cleared a stuck walk)")
+		end
+		if cfg.DOOR and cfg.DOOR_RETURN then door.applyWatch() end
+	end
+
+	watchdogThread = task.spawn(function()
+		while alive do
+			task.wait(EVERY)
+			if not alive then break end
+			local ok, err = pcall(pass)
+			if not ok and cfg.DEBUG then print("[Watchdog] error: " .. tostring(err)) end
+		end
+	end)
+end
