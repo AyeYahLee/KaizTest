@@ -404,6 +404,7 @@ local attackSeq = 0
 local SCAN_INTERVAL = 0.1 -- enemy search runs ~10x/sec; facing still updates every frame
 local nextScan = 0
 local curTarget
+local downedAt, downedNear = 0, false -- cached downed-teammate scan (see auraTick)
 
 -- nearest living enemy HumanoidRootPart within range, or nil
 local function nearestEnemy(origin, range)
@@ -509,8 +510,13 @@ local function auraTick()
 		return
 	end
 
-	-- every frame: pause instantly while a downed player is close (revive window)
-	if downedNearby(origin) then return end
+	-- pause while a downed player is close (revive window). The player scan allocates a table, so it is reused for
+	-- one scan interval; while no one is downed it is always fresh right before a swing goes out
+	if now >= downedAt or (not downedNear and now >= nextSwing) then
+		downedAt = now + SCAN_INTERVAL
+		downedNear = downedNearby(origin)
+	end
+	if downedNear then return end
 
 	local aim = isArcher and leadAim(target, origin) or target.Position
 	local toAim = aim - origin
@@ -546,6 +552,7 @@ local function applyKillAura()
 	if cfg.KILL_AURA and alive then
 		if not auraConn then
 			nextSwing, nextScan, curTarget = 0, 0, nil
+			downedAt, downedNear = 0, false
 			auraConn = RunService.RenderStepped:Connect(auraStep)
 		end
 	elseif auraConn then
@@ -2166,6 +2173,7 @@ do
 	local tracked, seenOffers = {}, {} -- tracked = fallback stack counter
 	local handledFrames = setmetatable({}, { __mode = "k" })
 	local pickRemote
+	local boonFrame, nextFrameSearch = nil, 0 -- cached BoonChoice frame / earliest time of the next full PlayerGui search
 	local pickGen = 0 -- bumped on every toggle, so a queued pick can detect it is stale
 	local lastFire, remoteSeenAt = 0, -1000
 
@@ -2386,8 +2394,18 @@ do
 	-- ---- fallback: read the choice screen if no offer event was ever seen ----
 	local function guiPoll()
 		if os.clock() - remoteSeenAt < 40 then return end
-		local pg = lp:FindFirstChild("PlayerGui")
-		local fr = pg and pg:FindFirstChild("BoonChoice", true)
+		-- the frame is normally delivered by the DescendantAdded hook in applyBoon; the full PlayerGui search below
+		-- is only a safety net (a frame that already existed), and runs at most every 5 s while none is cached
+		local fr = boonFrame
+		if not (fr and fr.Parent) then
+			boonFrame = nil
+			local now = os.clock()
+			if now < nextFrameSearch then return end
+			nextFrameSearch = now + 5
+			local pg = lp:FindFirstChild("PlayerGui")
+			fr = pg and pg:FindFirstChild("BoonChoice", true)
+			boonFrame = fr
+		end
 		if not fr or handledFrames[fr] then return end
 
 		local list = {}
@@ -2412,7 +2430,15 @@ do
 		table.clear(boonConns)
 		if not (alive and cfg.BOON_ENABLED) then return end
 
+		boonFrame, nextFrameSearch = nil, 0
 		boonThread = task.spawn(function()
+			-- catch the choice screen the moment it is added (cleared with boonConns on toggle / unload)
+			local pg = lp:FindFirstChild("PlayerGui")
+			if pg then
+				boonConns[#boonConns + 1] = pg.DescendantAdded:Connect(function(d)
+					if d.Name == "BoonChoice" then boonFrame = d end
+				end)
+			end
 			hookMatchEvent()
 			while alive and cfg.BOON_ENABLED do
 				pcall(guiPoll)
