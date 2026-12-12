@@ -1,543 +1,397 @@
+-- Optimize helper: one toggle = 30 FPS cap + lower graphics + auto-reconnect to the same server.
+-- Independent of the farm script (own _G.NoxarOptimize namespace, own GUI).
+-- Event-driven only: no polling loops.
+
+-- ===== settings =====
+local TARGET_FPS = 30
+local LOWER_GRAPHICS = true         -- quality level 1, shadows off, terrain decoration off
+local DISABLE_3D = false            -- default for the panel's "3D off" switch (the switch is saved and overrides this)
+local MAX_ATTEMPTS = 8
+local FIRST_DELAY = 3               -- seconds before the first rejoin try (farm script waits 2-3s)
+local DISABLE_OLD_WATCHER = false   -- true = disconnect the farm script's own ErrorPrompt watcher while ON
+local SCRIPT_URL = ""               -- optional raw URL of this script, re-queued on teleport
+local SAVE_FILE = "NoxarOptimize.json"
+-- ====================
+
+-- prevent duplicate runs
+if _G.NoxarOptimize and _G.NoxarOptimize.Destroy then
+	pcall(_G.NoxarOptimize.Destroy)
+end
+
+if not game:IsLoaded() then game.Loaded:Wait() end
+
 local Players = game:GetService("Players")
-local RS = game:GetService("ReplicatedStorage")
+local TeleportService = game:GetService("TeleportService")
+local GuiService = game:GetService("GuiService")
+local CoreGui = game:GetService("CoreGui")
 local HttpService = game:GetService("HttpService")
-local LP = Players.LocalPlayer
+local RunService = game:GetService("RunService")
+local Lighting = game:GetService("Lighting")
+local lp = Players.LocalPlayer
 
-local DataPullFunc = RS.CommonLibrary.Tool.RemoteManager.Funcs.DataPullFunc
-local AreaPickUp = workspace:WaitForChild("AreaPickUp")
+local enabled = false
+local state = "idle"            -- idle | watch | rejoin | dead
+local attempts = 0
+local target = nil              -- { placeId, jobId }
+local prevCap = nil
+local queued = false
+local disable3D = DISABLE_3D    -- current state of the panel's "3D off" switch
+local renderOff = false         -- whether we actually turned 3D rendering off
+local capActive = false
+local conns = {}
+local retryThread, watchThread
 
-local DEFAULT_EGG_TMPL = 201 -- Fire Egg (original default, kept so it still works with no setup)
-local selectedEggIds = {[DEFAULT_EGG_TMPL] = true} -- set of TmplId -> true
-local COLLECT_DELAY = 0.2
-local LOOP_DELAY = 2
-local TP_OFFSET = Vector3.new(0, 3, 0)
-
-local running = false
-local runId = 0
-local savedPos = nil  -- saved return position
-local MIN_EGGS = 4  -- minimum eggs before starting a collect run
-
--- ── Save / Load (survives rejoins, since writefile persists to disk) ───────────
-local SETTINGS_FILE = "AutoFireEgg_NoxarSave.json"
-
-local function saveSettings()
-    if not writefile then return end
-
-    local idsList = {}
-    for id in pairs(selectedEggIds) do table.insert(idsList, id) end
-
-    local data = {
-        selectedEggIds = idsList,
-        loopDelay = LOOP_DELAY,
-        minEggs = MIN_EGGS,
-        running = running,
-        savedPos = savedPos and {savedPos.X, savedPos.Y, savedPos.Z} or nil,
-    }
-
-    pcall(function()
-        writefile(SETTINGS_FILE, HttpService:JSONEncode(data))
-    end)
-end
-
-local function loadSettings()
-    if not (isfile and readfile and isfile(SETTINGS_FILE)) then return end
-
-    local ok, data = pcall(function()
-        return HttpService:JSONDecode(readfile(SETTINGS_FILE))
-    end)
-    if not (ok and data) then return end
-
-    if data.selectedEggIds and #data.selectedEggIds > 0 then
-        local newSet = {}
-        for _, id in ipairs(data.selectedEggIds) do
-            if tonumber(id) then newSet[tonumber(id)] = true end
-        end
-        if next(newSet) then selectedEggIds = newSet end
-    end
-
-    LOOP_DELAY = tonumber(data.loopDelay) or LOOP_DELAY
-    MIN_EGGS = tonumber(data.minEggs) or MIN_EGGS
-    running = data.running or false
-
-    if data.savedPos and #data.savedPos == 3 then
-        savedPos = Vector3.new(data.savedPos[1], data.savedPos[2], data.savedPos[3])
-    end
-end
-
-loadSettings()
-
--- ── Helpers ───────────────────────────────────────────────────────────────────
-local function teleportTo(pos)
-    local char = LP.Character
-    if not char then return end
-    local root = char:FindFirstChild("HumanoidRootPart")
-    if not root then return end
-    root.CFrame = CFrame.new(pos + TP_OFFSET)
-    task.wait(0.1)
-end
-
-local function getSelectedEggs()
-    local eggs = {}
-    for _, part in ipairs(AreaPickUp:GetChildren()) do
-        if part:IsA("BasePart") then
-            local tmpl = part:GetAttribute("TmplId")
-            if tmpl and selectedEggIds[tmpl] then
-                local id = tonumber(part.Name)
-                if id then
-                    table.insert(eggs, {id = id, pos = part.Position, part = part})
-                end
-            end
-        end
-    end
-    return eggs
-end
-
--- Scans every pickup currently in AreaPickUp and counts them by TmplId,
--- regardless of what's currently selected -- this is how you discover
--- what egg IDs exist nearby before typing them into the ID box.
-local function scanEggTypes()
-    local counts = {}
-    for _, part in ipairs(AreaPickUp:GetChildren()) do
-        if part:IsA("BasePart") then
-            local tmpl = part:GetAttribute("TmplId")
-            if tmpl then
-                counts[tmpl] = (counts[tmpl] or 0) + 1
-            end
-        end
-    end
-    local sortedIds = {}
-    for tmpl in pairs(counts) do table.insert(sortedIds, tmpl) end
-    table.sort(sortedIds)
-    return counts, sortedIds
-end
-
-local function collectEgg(egg, statusLbl)
-    teleportTo(egg.pos)
-    local ok = pcall(function()
-        DataPullFunc:InvokeServer("AreaPickUpChannel", egg.id)
-    end)
-    if statusLbl then
-        statusLbl.Text = (ok and "✅" or "❌").." ID: "..egg.id
-    end
-    task.wait(COLLECT_DELAY)
-end
-
-local function returnToSaved(statusLbl)
-    if not savedPos then return end
-
-    local char = LP.Character
-    local root = char and char:FindFirstChild("HumanoidRootPart")
-    if not root then return end
-
-    -- Don't teleport if we're already at the saved position
-    if (root.Position - savedPos).Magnitude <= 5 then
-        return
-    end
-
-    statusLbl.Text = "🏠 Returning to saved pos..."
-    teleportTo(savedPos)
-end
-
-local function startCollecting(statusLbl)
-    local myId = runId
-    local total = 0
-    while running and runId == myId do
-        local eggs = getSelectedEggs()
-
-        if #eggs < MIN_EGGS then
-            -- Not enough eggs yet — return to saved pos and wait
-            returnToSaved(statusLbl)
-            statusLbl.Text = "⏳ "..#eggs.."/"..MIN_EGGS.." eggs...\nWaiting for more..."
-            task.wait(LOOP_DELAY)
-            continue
-        end
-
-        -- Enough eggs — go collect them all
-        for _, egg in ipairs(eggs) do
-            if not running or runId ~= myId then break end
-            collectEgg(egg, statusLbl)
-            total += 1
-        end
-
-        if running and runId == myId then
-            -- Always return after collecting
-            returnToSaved(statusLbl)
-            statusLbl.Text = "♻️ Loop done! Total: "..total.."\nWaiting "..LOOP_DELAY.."s..."
-            task.wait(LOOP_DELAY)
-        end
-    end
-    -- Return to saved pos when stopped too
-    returnToSaved(statusLbl)
-    statusLbl.Text = "Stopped. Total collected: "..total
-end
-
--- ── GUI ───────────────────────────────────────────────────────────────────────
-local UIS = game:GetService("UserInputService")
-
-local old = LP.PlayerGui:FindFirstChild("FireEggGui")
+-- ---------- GUI ----------
+local parent = (gethui and gethui()) or CoreGui
+local old = parent:FindFirstChild("OptimizeGui")
 if old then old:Destroy() end
 
-local sg = Instance.new("ScreenGui")
-sg.Name = "FireEggGui"; sg.ResetOnSpawn = false; sg.Parent = LP.PlayerGui
+local gui = Instance.new("ScreenGui")
+gui.Name = "OptimizeGui"
+gui.ResetOnSpawn = false
+gui.Parent = parent
 
-local frame = Instance.new("Frame", sg)
-frame.Size = UDim2.new(0, 220, 0, 260)
-frame.Position = UDim2.new(0.5, -110, 0.5, -130)
-frame.BackgroundColor3 = Color3.fromRGB(18, 18, 18)
+local frame = Instance.new("Frame")
+frame.Size = UDim2.fromOffset(210, 80)
+frame.Position = UDim2.new(1, -220, 0, 70)
+frame.BackgroundColor3 = Color3.fromRGB(16, 10, 28)
 frame.BorderSizePixel = 0
-frame.ClipsDescendants = true
-Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 12)
+frame.Active = true
+frame.Draggable = true
+frame.Parent = gui
+Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 10)
+local stroke = Instance.new("UIStroke", frame)
+stroke.Color = Color3.fromRGB(168, 85, 255)
+stroke.Thickness = 1.5
 
-local FULL_HEIGHT = 260
-
--- Title bar (fixed, not part of the scroll) — used for dragging and
--- holds the minimize button.
-local titleBar = Instance.new("Frame", frame)
-titleBar.Size = UDim2.new(1, 0, 0, 32)
-titleBar.Position = UDim2.new(0, 0, 0, 0)
-titleBar.BackgroundTransparency = 1
-titleBar.BorderSizePixel = 0
-
--- Drag (moved to titleBar instead of the whole frame, so dragging
--- doesn't fight with scrolling the content below it)
-local dragging, dragStart, dragOrigin = false, nil, nil
-titleBar.InputBegan:Connect(function(i)
-    if i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseButton1 then
-        dragging = true; dragStart = i.Position; dragOrigin = frame.Position end end)
-titleBar.InputEnded:Connect(function(i)
-    if i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseButton1 then
-        dragging = false end end)
-UIS.InputChanged:Connect(function(i)
-    if dragging and (i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseMovement) then
-        local d = i.Position - dragStart
-        frame.Position = UDim2.new(dragOrigin.X.Scale, dragOrigin.X.Offset + d.X, dragOrigin.Y.Scale, dragOrigin.Y.Offset + d.Y)
-    end end)
-
--- Title
-local title = Instance.new("TextLabel", titleBar)
-title.Size = UDim2.new(1, -40, 1, 0)
-title.Position = UDim2.new(0, 8, 0, 0)
+local title = Instance.new("TextLabel", frame)
 title.BackgroundTransparency = 1
-title.Text = "🔥 Auto Egg Farm"
-title.TextColor3 = Color3.fromRGB(255, 160, 50)
+title.Position = UDim2.fromOffset(10, 4)
+title.Size = UDim2.fromOffset(90, 26)
 title.Font = Enum.Font.GothamBold
 title.TextSize = 14
+title.TextColor3 = Color3.fromRGB(235, 215, 255)
 title.TextXAlignment = Enum.TextXAlignment.Left
+title.Text = "Optimize"
 
--- Minimize button
-local minBtn = Instance.new("TextButton", titleBar)
-minBtn.Size = UDim2.new(0, 26, 0, 26)
-minBtn.Position = UDim2.new(1, -30, 0.5, -13)
-minBtn.BackgroundColor3 = Color3.fromRGB(45, 45, 45)
-minBtn.TextColor3 = Color3.fromRGB(220, 220, 220)
-minBtn.Font = Enum.Font.GothamBold
-minBtn.TextSize = 14
-minBtn.Text = "—"
-minBtn.BorderSizePixel = 0
-Instance.new("UICorner", minBtn).CornerRadius = UDim.new(0, 6)
+local toggle = Instance.new("TextButton", frame)
+toggle.Size = UDim2.fromOffset(56, 24)
+toggle.Position = UDim2.new(1, -66, 0, 5)
+toggle.BorderSizePixel = 0
+toggle.Font = Enum.Font.GothamBold
+toggle.TextSize = 12
+toggle.TextColor3 = Color3.new(1, 1, 1)
+Instance.new("UICorner", toggle).CornerRadius = UDim.new(0, 6)
 
--- Scrollable content area — everything below the title bar lives in
--- here now, so the panel itself can stay short while still fitting all
--- the controls; scroll instead of overflowing off-screen.
-local scroll = Instance.new("ScrollingFrame", frame)
-scroll.Size = UDim2.new(1, 0, 1, -32)
-scroll.Position = UDim2.new(0, 0, 0, 32)
-scroll.BackgroundTransparency = 1
-scroll.BorderSizePixel = 0
-scroll.ScrollBarThickness = 4
-scroll.ScrollBarImageColor3 = Color3.fromRGB(255, 160, 50)
-scroll.CanvasSize = UDim2.new(0, 0, 0, 0)
-scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+local label3d = Instance.new("TextLabel", frame)
+label3d.BackgroundTransparency = 1
+label3d.Position = UDim2.fromOffset(10, 30)
+label3d.Size = UDim2.fromOffset(130, 24)
+label3d.Font = Enum.Font.Gotham
+label3d.TextSize = 12
+label3d.TextColor3 = Color3.fromRGB(185, 100, 255)
+label3d.TextXAlignment = Enum.TextXAlignment.Left
+label3d.Text = "3D rendering off"
 
-local listLayout = Instance.new("UIListLayout", scroll)
-listLayout.Padding = UDim.new(0, 6)
-listLayout.SortOrder = Enum.SortOrder.LayoutOrder
+local sw3d = Instance.new("TextButton", frame)
+sw3d.Size = UDim2.fromOffset(56, 22)
+sw3d.Position = UDim2.new(1, -66, 0, 31)
+sw3d.BorderSizePixel = 0
+sw3d.Font = Enum.Font.GothamBold
+sw3d.TextSize = 12
+sw3d.TextColor3 = Color3.new(1, 1, 1)
+Instance.new("UICorner", sw3d).CornerRadius = UDim.new(0, 6)
 
-local scrollPad = Instance.new("UIPadding", scroll)
-scrollPad.PaddingLeft = UDim.new(0, 8)
-scrollPad.PaddingRight = UDim.new(0, 8)
-scrollPad.PaddingTop = UDim.new(0, 4)
-scrollPad.PaddingBottom = UDim.new(0, 8)
+local status = Instance.new("TextLabel", frame)
+status.BackgroundTransparency = 1
+status.Position = UDim2.fromOffset(10, 58)
+status.Size = UDim2.new(1, -20, 0, 18)
+status.Font = Enum.Font.Gotham
+status.TextSize = 10
+status.TextColor3 = Color3.fromRGB(150, 130, 175)
+status.TextXAlignment = Enum.TextXAlignment.Left
+status.TextTruncate = Enum.TextTruncate.AtEnd
+status.Text = "Off"
 
--- Minimize toggle — shrinks the whole panel down to just the title bar
-minBtn.MouseButton1Click:Connect(function()
-    local minimized = not scroll.Visible
-    scroll.Visible = minimized
-    frame.Size = minimized and UDim2.new(0, 220, 0, FULL_HEIGHT) or UDim2.new(0, 220, 0, 32)
-    minBtn.Text = minimized and "—" or "▢"
-end)
+local function setStatus(t) status.Text = t end
 
--- Egg count
-local countLbl = Instance.new("TextLabel", scroll)
-countLbl.LayoutOrder = 1
-countLbl.Size = UDim2.new(1, 0, 0, 24)
-countLbl.BackgroundColor3 = Color3.fromRGB(28, 28, 28)
-countLbl.BorderSizePixel = 0
-countLbl.TextColor3 = Color3.fromRGB(180, 180, 180)
-countLbl.Font = Enum.Font.Gotham
-countLbl.TextSize = 11
-countLbl.Text = "Selected eggs found: "..#getSelectedEggs()
-Instance.new("UICorner", countLbl).CornerRadius = UDim.new(0, 6)
-task.spawn(function()
-    while task.wait(2) do
-        countLbl.Text = "Selected eggs found: "..#getSelectedEggs()
-    end
-end)
-
--- Status
-local statusLbl = Instance.new("TextLabel", scroll)
-statusLbl.LayoutOrder = 2
-statusLbl.Size = UDim2.new(1, 0, 0, 40)
-statusLbl.BackgroundColor3 = Color3.fromRGB(28, 28, 28)
-statusLbl.BorderSizePixel = 0
-statusLbl.Text = "Press Start to begin"
-statusLbl.TextColor3 = Color3.fromRGB(180, 255, 180)
-statusLbl.Font = Enum.Font.Gotham
-statusLbl.TextSize = 11
-statusLbl.TextWrapped = true
-Instance.new("UICorner", statusLbl).CornerRadius = UDim.new(0, 8)
-
--- Delay row
-local delayRow = Instance.new("Frame", scroll)
-delayRow.LayoutOrder = 3
-delayRow.Size = UDim2.new(1, 0, 0, 26)
-delayRow.BackgroundColor3 = Color3.fromRGB(28, 28, 28)
-delayRow.BorderSizePixel = 0
-Instance.new("UICorner", delayRow).CornerRadius = UDim.new(0, 6)
-local dlbl = Instance.new("TextLabel", delayRow)
-dlbl.Size = UDim2.new(0.55, 0, 1, 0); dlbl.Position = UDim2.new(0, 8, 0, 0)
-dlbl.BackgroundTransparency = 1; dlbl.Text = "Loop delay (s):"
-dlbl.TextColor3 = Color3.fromRGB(150, 150, 150); dlbl.Font = Enum.Font.Gotham
-dlbl.TextSize = 10; dlbl.TextXAlignment = Enum.TextXAlignment.Left
-local dbox = Instance.new("TextBox", delayRow)
-dbox.Size = UDim2.new(0.35, 0, 0, 20); dbox.Position = UDim2.new(0.62, 0, 0.5, -10)
-dbox.BackgroundColor3 = Color3.fromRGB(40, 40, 40); dbox.Text = tostring(LOOP_DELAY)
-dbox.TextColor3 = Color3.fromRGB(255, 255, 255); dbox.Font = Enum.Font.GothamBold
-dbox.TextSize = 11; dbox.BorderSizePixel = 0; dbox.ClearTextOnFocus = false
-Instance.new("UICorner", dbox).CornerRadius = UDim.new(0, 4)
-dbox.FocusLost:Connect(function() LOOP_DELAY = tonumber(dbox.Text) or 2; dbox.Text = tostring(LOOP_DELAY); saveSettings() end)
-
--- Scan button — reveals what egg TmplIds actually exist in AreaPickUp
--- right now, so you know what to type into the ID box below instead of
--- guessing.
-local scanBtn = Instance.new("TextButton", scroll)
-scanBtn.LayoutOrder = 4
-scanBtn.Size = UDim2.new(1, 0, 0, 26)
-scanBtn.BackgroundColor3 = Color3.fromRGB(50, 50, 50)
-scanBtn.TextColor3 = Color3.fromRGB(255, 220, 150)
-scanBtn.Font = Enum.Font.GothamBold
-scanBtn.TextSize = 11
-scanBtn.Text = "🔍 Scan Egg Types"
-scanBtn.BorderSizePixel = 0
-Instance.new("UICorner", scanBtn).CornerRadius = UDim.new(0, 6)
-
-local eggTypesLbl = Instance.new("TextLabel", scroll)
-eggTypesLbl.LayoutOrder = 5
-eggTypesLbl.Size = UDim2.new(1, 0, 0, 38)
-eggTypesLbl.BackgroundColor3 = Color3.fromRGB(28, 28, 28)
-eggTypesLbl.BorderSizePixel = 0
-eggTypesLbl.Text = "Tap Scan to see nearby egg IDs"
-eggTypesLbl.TextColor3 = Color3.fromRGB(160, 160, 160)
-eggTypesLbl.Font = Enum.Font.Gotham
-eggTypesLbl.TextSize = 10
-eggTypesLbl.TextWrapped = true
-eggTypesLbl.TextXAlignment = Enum.TextXAlignment.Left
-eggTypesLbl.TextYAlignment = Enum.TextYAlignment.Top
-Instance.new("UICorner", eggTypesLbl).CornerRadius = UDim.new(0, 6)
-
-scanBtn.MouseButton1Click:Connect(function()
-    local counts, sortedIds = scanEggTypes()
-    if #sortedIds == 0 then
-        eggTypesLbl.Text = "No pickups found nearby."
-        return
-    end
-    local parts = {}
-    for _, tmpl in ipairs(sortedIds) do
-        local marker = selectedEggIds[tmpl] and " ✅" or ""
-        table.insert(parts, tostring(tmpl)..": "..counts[tmpl]..marker)
-    end
-    eggTypesLbl.Text = table.concat(parts, "   ")
-end)
-
--- Egg ID(s) row — type one or more TmplIds (comma-separated) to switch
--- what this farms. Whatever's found here (from the scan above) is what
--- you type in, e.g. "201,305,87". Leaving it as the default keeps
--- farming the original Fire Egg TmplId with no setup needed.
-local idRow = Instance.new("Frame", scroll)
-idRow.LayoutOrder = 6
-idRow.Size = UDim2.new(1, 0, 0, 26)
-idRow.BackgroundColor3 = Color3.fromRGB(28, 28, 28)
-idRow.BorderSizePixel = 0
-Instance.new("UICorner", idRow).CornerRadius = UDim.new(0, 6)
-local idlbl = Instance.new("TextLabel", idRow)
-idlbl.Size = UDim2.new(0.4, 0, 1, 0); idlbl.Position = UDim2.new(0, 8, 0, 0)
-idlbl.BackgroundTransparency = 1; idlbl.Text = "Egg IDs:"
-idlbl.TextColor3 = Color3.fromRGB(150, 150, 150); idlbl.Font = Enum.Font.Gotham
-idlbl.TextSize = 10; idlbl.TextXAlignment = Enum.TextXAlignment.Left
-local idBox = Instance.new("TextBox", idRow)
-idBox.Size = UDim2.new(0.55, 0, 0, 20); idBox.Position = UDim2.new(0.42, 0, 0.5, -10)
-local function currentEggIdsText()
-    local ids = {}
-    for id in pairs(selectedEggIds) do table.insert(ids, id) end
-    table.sort(ids)
-    return table.concat(ids, ",")
+local function paintToggle()
+	toggle.Text = enabled and "ON" or "OFF"
+	toggle.BackgroundColor3 = enabled and Color3.fromRGB(40, 170, 95) or Color3.fromRGB(200, 55, 75)
 end
 
-idBox.BackgroundColor3 = Color3.fromRGB(40, 40, 40); idBox.Text = currentEggIdsText()
-idBox.TextColor3 = Color3.fromRGB(255, 255, 255); idBox.Font = Enum.Font.GothamBold
-idBox.TextSize = 10; idBox.BorderSizePixel = 0; idBox.ClearTextOnFocus = false
-Instance.new("UICorner", idBox).CornerRadius = UDim.new(0, 4)
+-- ---------- helpers ----------
+local function track(c) conns[#conns + 1] = c; return c end
 
-idBox.FocusLost:Connect(function()
-    local newSet = {}
-    for numStr in idBox.Text:gmatch("%d+") do
-        local n = tonumber(numStr)
-        if n then newSet[n] = true end
-    end
-    -- Only replace the selection if at least one valid number was typed --
-    -- an empty/garbled box just keeps whatever was selected before,
-    -- instead of silently farming nothing.
-    if next(newSet) then
-        selectedEggIds = newSet
-    end
-    idBox.Text = currentEggIdsText()
-    saveSettings()
-end)
-
--- Minimum eggs row — was previously a hardcoded MIN_EGGS = 4 with no
--- way to change it; now editable the same way the loop delay is.
-local minRow = Instance.new("Frame", scroll)
-minRow.LayoutOrder = 7
-minRow.Size = UDim2.new(1, 0, 0, 26)
-minRow.BackgroundColor3 = Color3.fromRGB(28, 28, 28)
-minRow.BorderSizePixel = 0
-Instance.new("UICorner", minRow).CornerRadius = UDim.new(0, 6)
-local minlbl = Instance.new("TextLabel", minRow)
-minlbl.Size = UDim2.new(0.55, 0, 1, 0); minlbl.Position = UDim2.new(0, 8, 0, 0)
-minlbl.BackgroundTransparency = 1; minlbl.Text = "Min eggs to start:"
-minlbl.TextColor3 = Color3.fromRGB(150, 150, 150); minlbl.Font = Enum.Font.Gotham
-minlbl.TextSize = 10; minlbl.TextXAlignment = Enum.TextXAlignment.Left
-local minBox = Instance.new("TextBox", minRow)
-minBox.Size = UDim2.new(0.35, 0, 0, 20); minBox.Position = UDim2.new(0.62, 0, 0.5, -10)
-minBox.BackgroundColor3 = Color3.fromRGB(40, 40, 40); minBox.Text = tostring(MIN_EGGS)
-minBox.TextColor3 = Color3.fromRGB(255, 255, 255); minBox.Font = Enum.Font.GothamBold
-minBox.TextSize = 11; minBox.BorderSizePixel = 0; minBox.ClearTextOnFocus = false
-Instance.new("UICorner", minBox).CornerRadius = UDim.new(0, 4)
-minBox.FocusLost:Connect(function()
-    local n = tonumber(minBox.Text)
-    if n and n >= 1 then
-        MIN_EGGS = math.floor(n)
-    end
-    minBox.Text = tostring(MIN_EGGS)
-    saveSettings()
-end)
-
--- Save position row (two buttons side by side)
-local posRow = Instance.new("Frame", scroll)
-posRow.LayoutOrder = 8
-posRow.Size = UDim2.new(1, 0, 0, 30)
-posRow.BackgroundTransparency = 1
-
-local savePosBtn = Instance.new("TextButton", posRow)
-savePosBtn.Size = UDim2.new(0.58, -4, 1, 0)
-savePosBtn.Position = UDim2.new(0, 0, 0, 0)
-savePosBtn.BackgroundColor3 = Color3.fromRGB(40, 80, 160)
-savePosBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-savePosBtn.Font = Enum.Font.GothamBold
-savePosBtn.TextSize = 11
-savePosBtn.Text = "📍 Save Position"
-savePosBtn.BorderSizePixel = 0
-Instance.new("UICorner", savePosBtn).CornerRadius = UDim.new(0, 8)
-
-local clearPosBtn = Instance.new("TextButton", posRow)
-clearPosBtn.Size = UDim2.new(0.42, -4, 1, 0)
-clearPosBtn.Position = UDim2.new(0.58, 4, 0, 0)
-clearPosBtn.BackgroundColor3 = Color3.fromRGB(60, 60, 60)
-clearPosBtn.TextColor3 = Color3.fromRGB(200, 200, 200)
-clearPosBtn.Font = Enum.Font.GothamBold
-clearPosBtn.TextSize = 11
-clearPosBtn.Text = "❌ Clear"
-clearPosBtn.BorderSizePixel = 0
-Instance.new("UICorner", clearPosBtn).CornerRadius = UDim.new(0, 8)
-
--- Saved pos label -- reflects a loaded position from a previous session
--- if one exists, instead of always showing "No position saved"
-local posLbl = Instance.new("TextLabel", scroll)
-posLbl.LayoutOrder = 9
-posLbl.Size = UDim2.new(1, 0, 0, 20)
-posLbl.BackgroundTransparency = 1
-if savedPos then
-    posLbl.Text = string.format("📍 %.0f, %.0f, %.0f", savedPos.X, savedPos.Y, savedPos.Z)
-    posLbl.TextColor3 = Color3.fromRGB(100, 220, 100)
-else
-    posLbl.Text = "No position saved"
-    posLbl.TextColor3 = Color3.fromRGB(120, 120, 120)
-end
-posLbl.Font = Enum.Font.Gotham
-posLbl.TextSize = 10
-posLbl.TextXAlignment = Enum.TextXAlignment.Left
-
-savePosBtn.MouseButton1Click:Connect(function()
-    local char = LP.Character
-    local root = char and char:FindFirstChild("HumanoidRootPart")
-    if root then
-        savedPos = root.Position
-        posLbl.Text = string.format("📍 %.0f, %.0f, %.0f", savedPos.X, savedPos.Y, savedPos.Z)
-        posLbl.TextColor3 = Color3.fromRGB(100, 220, 100)
-        savePosBtn.BackgroundColor3 = Color3.fromRGB(30, 120, 60)
-        savePosBtn.Text = "📍 Saved!"
-        task.delay(1.5, function() savePosBtn.Text = "📍 Save Position"; savePosBtn.BackgroundColor3 = Color3.fromRGB(40, 80, 160) end)
-        saveSettings()
-    end
-end)
-
-clearPosBtn.MouseButton1Click:Connect(function()
-    savedPos = nil
-    posLbl.Text = "No position saved"
-    posLbl.TextColor3 = Color3.fromRGB(120, 120, 120)
-    saveSettings()
-end)
-
--- Start/Stop -- initial color/text reflects a loaded running state
--- (actual thread resume happens in the delayed block further down)
-local btn = Instance.new("TextButton", scroll)
-btn.LayoutOrder = 10
-btn.Size = UDim2.new(1, 0, 0, 36)
-btn.BackgroundColor3 = running and Color3.fromRGB(160, 30, 10) or Color3.fromRGB(200, 80, 20)
-btn.TextColor3 = Color3.fromRGB(255, 255, 255)
-btn.Font = Enum.Font.GothamBold
-btn.TextSize = 14
-btn.Text = running and "⏹ Stop" or "▶ Start"
-btn.BorderSizePixel = 0
-Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 10)
-
-local function setRunningState(state)
-    running = state
-    if running then
-        runId += 1
-        btn.BackgroundColor3 = Color3.fromRGB(160, 30, 10)
-        btn.Text = "⏹ Stop"
-        statusLbl.Text = "Starting..."
-        task.spawn(function() startCollecting(statusLbl) end)
-    else
-        btn.BackgroundColor3 = Color3.fromRGB(200, 80, 20)
-        btn.Text = "▶ Start"
-        statusLbl.Text = "Stopping..."
-    end
-    saveSettings()
+local function clearConns()
+	for i = #conns, 1, -1 do
+		pcall(function() conns[i]:Disconnect() end)
+		conns[i] = nil
+	end
 end
 
-btn.MouseButton1Click:Connect(function()
-    setRunningState(not running)
+local function cancelThread(th)
+	if th then pcall(task.cancel, th) end
+end
+
+-- ---------- FPS cap ----------
+local function applyCap()
+	if not setfpscap then return false end
+	if prevCap == nil then
+		local ok, v = pcall(function() return getfpscap and getfpscap() end)
+		prevCap = (ok and type(v) == "number" and v > 0) and v or 60
+	end
+	return pcall(setfpscap, TARGET_FPS)
+end
+
+local function restoreCap()
+	if setfpscap and prevCap then pcall(setfpscap, prevCap) end
+	prevCap = nil
+end
+
+-- ---------- graphics ----------
+local prevGfx = nil
+
+local function applyGraphics()
+	if prevGfx or not LOWER_GRAPHICS then return end
+	prevGfx = {}
+	if LOWER_GRAPHICS then
+		pcall(function()
+			local r = settings().Rendering
+			prevGfx.quality = r.QualityLevel
+			r.QualityLevel = Enum.QualityLevel.Level01
+		end)
+		pcall(function()
+			prevGfx.shadows = Lighting.GlobalShadows
+			Lighting.GlobalShadows = false
+		end)
+		pcall(function()
+			prevGfx.decoration = workspace.Terrain.Decoration
+			workspace.Terrain.Decoration = false
+		end)
+	end
+end
+
+local function restoreGraphics()
+	if not prevGfx then return end
+	local p = prevGfx
+	prevGfx = nil
+	if p.quality ~= nil then pcall(function() settings().Rendering.QualityLevel = p.quality end) end
+	if p.shadows ~= nil then pcall(function() Lighting.GlobalShadows = p.shadows end) end
+	if p.decoration ~= nil then pcall(function() workspace.Terrain.Decoration = p.decoration end) end
+end
+
+-- ---------- 3D rendering + status text ----------
+-- 3D is off only while Optimize is ON and the "3D rendering off" switch is ON.
+local function apply3D()
+	if enabled and disable3D then
+		if not renderOff then
+			renderOff = pcall(function() RunService:Set3dRenderingEnabled(false) end)
+		end
+	elseif renderOff then
+		pcall(function() RunService:Set3dRenderingEnabled(true) end)
+		renderOff = false
+	end
+end
+
+local function activeText()
+	local parts = {}
+	if capActive then parts[#parts + 1] = TARGET_FPS .. " FPS" end
+	if LOWER_GRAPHICS then parts[#parts + 1] = "low gfx" end
+	if disable3D then parts[#parts + 1] = "3D off" end
+	parts[#parts + 1] = "reconnect"
+	return table.concat(parts, " | ")
+end
+
+-- ---------- server info ----------
+local function readAccessCode()
+	local ok, jd = pcall(function() return lp:GetJoinData() end)
+	local code = ok and type(jd) == "table" and jd.PrivateServerAccessCode
+	if type(code) == "string" and code ~= "" then return code end
+	return nil
+end
+
+local function captureTarget()
+	target = { placeId = game.PlaceId, jobId = game.JobId, code = readAccessCode() }
+	print(("[Optimize] place=%s | access code: %s"):format(
+		tostring(game.PlaceId),
+		target.code and "found (rejoin via private server code)" or "not found (rejoin with Teleport, like the farm script)"))
+end
+
+-- ---------- reconnect ----------
+local tryRejoin
+
+local function giveUp(msg)
+	state = "dead"
+	setStatus(msg)
+	warn("[Optimize] " .. msg)
+end
+
+local function scheduleRetry(delay)
+	cancelThread(retryThread)
+	retryThread = task.delay(delay, function() tryRejoin() end)
+end
+
+tryRejoin = function()
+	if not enabled or state ~= "rejoin" or not target then return end
+	attempts += 1
+	if attempts > MAX_ATTEMPTS then
+		return giveUp("Gave up - rejoin manually")
+	end
+	setStatus(("Rejoining %d/%d..."):format(attempts, MAX_ATTEMPTS))
+	local code = readAccessCode() or target.code
+	local ok, err = pcall(function()
+		if code then
+			TeleportService:TeleportToPrivateServer(target.placeId, code, { lp })
+		else
+			TeleportService:Teleport(target.placeId, lp)   -- same fallback the farm script uses
+		end
+	end)
+	if not ok then
+		warn("[Optimize] teleport call failed: " .. tostring(err))
+		scheduleRetry(math.min(5 * 2 ^ (attempts - 1), 60))
+	end
+	-- success: the place unloads. failure: TeleportInitFailed schedules the retry.
+end
+
+local function onTeleportFailed(player, result, msg)
+	if player ~= lp or state ~= "rejoin" then return end
+	warn(("[Optimize] teleport failed: %s - %s"):format(result.Name, tostring(msg)))
+	if result == Enum.TeleportResult.GameEnded or result == Enum.TeleportResult.GameNotFound then
+		return giveUp("Server ended - rejoin manually")
+	elseif result == Enum.TeleportResult.Unauthorized then
+		return giveUp("Roblox refused (Unauthorized)")
+	end
+	local wait
+	if result == Enum.TeleportResult.IsTeleporting then
+		attempts -= 1           -- someone else is mid-teleport, not our failure
+		wait = 15
+	elseif result == Enum.TeleportResult.Flooded then
+		wait = 20
+	else
+		wait = math.min(5 * 2 ^ (attempts - 1), 60)
+	end
+	setStatus(("%s - retry in %ds"):format(result.Name, math.floor(wait)))
+	scheduleRetry(wait)
+end
+
+local function onDisconnect()
+	if not enabled or state ~= "watch" then return end
+	state = "rejoin"
+	attempts = 0
+	setStatus("Disconnected - rejoining")
+	scheduleRetry(FIRST_DELAY)
+end
+
+local function isErrored()
+	local ok, t = pcall(function() return GuiService:GetErrorType() end)
+	return ok and t ~= Enum.ConnectionError.OK
+end
+
+local function hookDetection()
+	track(GuiService.ErrorMessageChanged:Connect(function()
+		if isErrored() then onDisconnect() end
+	end))
+	watchThread = task.spawn(function()
+		pcall(function()
+			local rpg = CoreGui:WaitForChild("RobloxPromptGui", 15)
+			local overlay = rpg and rpg:WaitForChild("promptOverlay", 15)
+			if overlay and enabled then
+				track(overlay.ChildAdded:Connect(function(child)
+					if child.Name == "ErrorPrompt" then onDisconnect() end
+				end))
+			end
+		end)
+	end)
+end
+
+-- ---------- persistence ----------
+local function saveState()
+	if not writefile then return end
+	pcall(function() writefile(SAVE_FILE, HttpService:JSONEncode({ enabled = enabled, disable3D = disable3D })) end)
+end
+
+local function loadState()
+	if not (isfile and readfile and isfile(SAVE_FILE)) then return false end
+	local ok, data = pcall(function() return HttpService:JSONDecode(readfile(SAVE_FILE)) end)
+	if ok and type(data) == "table" then
+		if type(data.disable3D) == "boolean" then disable3D = data.disable3D end
+		return data.enabled == true
+	end
+	return false
+end
+
+local function queueSelf()
+	if queued or SCRIPT_URL == "" or not queue_on_teleport then return end
+	queued = true
+	pcall(queue_on_teleport, ("loadstring(game:HttpGet(%q))()"):format(SCRIPT_URL))
+end
+
+-- ---------- enable / disable ----------
+local function enable()
+	if enabled then return end
+	enabled = true
+	state = "watch"
+	attempts = 0
+	captureTarget()
+	local capOk = applyCap()
+	capActive = capOk and true or false
+	applyGraphics()
+	apply3D()
+	hookDetection()
+	track(TeleportService.TeleportInitFailed:Connect(onTeleportFailed))
+	if DISABLE_OLD_WATCHER and _G.AnimeSoulsConnections and _G.AnimeSoulsConnections.promptErrorWatcher then
+		pcall(function() _G.AnimeSoulsConnections.promptErrorWatcher:Disconnect() end)
+	end
+	queueSelf()
+	paintToggle()
+	setStatus(activeText())
+	saveState()
+end
+
+local function disable(skipSave)
+	enabled = false
+	state = "idle"
+	cancelThread(retryThread); retryThread = nil
+	cancelThread(watchThread); watchThread = nil
+	clearConns()
+	restoreCap()
+	restoreGraphics()
+	apply3D()
+	paintToggle()
+	setStatus("Off")
+	if not skipSave then saveState() end
+end
+
+toggle.Activated:Connect(function()
+	if enabled then disable() else enable() end
 end)
 
-print("[FireEggs] Ready! Found "..#getSelectedEggs().." matching eggs.")
-
--- Auto-resume farming if it was running when settings were last saved
--- (e.g. right before a rejoin), so it picks back up without needing to
--- manually hit Start again. Small delay to let things settle first.
-if running then
-    task.delay(1, function()
-        setRunningState(true)
-    end)
+local function paint3D()
+	sw3d.Text = disable3D and "ON" or "OFF"
+	sw3d.BackgroundColor3 = disable3D and Color3.fromRGB(40, 170, 95) or Color3.fromRGB(70, 55, 95)
 end
+
+sw3d.Activated:Connect(function()
+	disable3D = not disable3D
+	paint3D()
+	if enabled then
+		apply3D()
+		if state == "watch" then setStatus(activeText()) end
+	end
+	saveState()
+end)
+
+_G.NoxarOptimize = {
+	Destroy = function()
+		disable(true)   -- keep saved ON state so a re-run restores it
+		if gui then gui:Destroy() end
+		_G.NoxarOptimize = nil
+	end,
+}
+
+paintToggle()
+local wasOn = loadState()
+paint3D()
+if wasOn then enable() end
+print("[Optimize] loaded")
