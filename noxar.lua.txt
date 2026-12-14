@@ -35,7 +35,29 @@ local Player = Players.LocalPlayer
 --========================--
 -- WindUI                 --
 --========================--
-local WindUI = loadstring(game:HttpGet("https://raw.githubusercontent.com/AyeYahLee/KaizTest/refs/heads/main/WindUI"))()
+local WindUI
+do
+    local okHttp, src = pcall(function()
+        return game:HttpGet("https://raw.githubusercontent.com/AyeYahLee/KaizTest/refs/heads/main/WindUI")
+    end)
+    if not okHttp or type(src) ~= "string" or #src < 100 then
+        error("[Noxar] Failed to download WindUI: " .. tostring(src))
+    end
+    -- Fix known minified declaration artifact in this WindUI build (`local a a={` -> `local a={`).
+    src = src:gsub("local a a=%{", "local a={", 1)
+
+    local fn, err = (loadstring or load)(src)
+    if not fn then
+        error("[Noxar] WindUI compile error: " .. tostring(err))
+    end
+
+    local okRun, lib = pcall(fn)
+    if not okRun or type(lib) ~= "table" then
+        error("[Noxar] WindUI runtime/load error: " .. tostring(lib))
+    end
+
+    WindUI = lib
+end
 
 local Window = WindUI:CreateWindow({
     Title = "Noxar",
