@@ -7298,6 +7298,31 @@ local Mark = {
 }
 
 
+local AuctionHouse = {
+    listings = {},
+    listingMap = {},
+    sellables = {},
+    sellableMap = {},
+    myListings = {},
+    myListingMap = {},
+    selectedListingId = nil,
+    selectedSellKey = nil,
+    selectedMyId = nil,
+    sellQty = 1,
+    sellPrice = 1000,
+    sellBuyout = 0,
+    sellHours = 1,
+    total = 0,
+    page = 1,
+    pages = 1,
+    note = "Idle",
+    lastPoll = 0,
+    lastMailAt = 0,
+    labels = {},
+    failed = {},
+}
+Hub.Auction = AuctionHouse
+
 function AuctionHouse.shared()
     if not AuctionHouse.sharedModule then
         local res = Game.require("Shared.Auction")
@@ -7777,6 +7802,32 @@ function AuctionHouse.stepAuto()
     end
 end
 -- Trade: player to player trading (remote "Trade" + event "TradeEv"). Items: gear, pet copies, fighter copies, eggs/items.
+local Trade = {
+    room = nil,
+    roomId = 0,
+    openedAt = 0,
+    updatedAt = 0,
+    offered = false,
+    requests = {},
+    players = {},
+    history = {},
+    asked = {},
+    done = 0,
+    mode = "Manual",
+    note = "Idle",
+    why = "-",
+    lastResult = "No trades yet",
+    playersAt = 0,
+}
+Hub.Trade = Trade
+
+Trade.Weights = {
+    gear = { [1] = 2, [2] = 5, [3] = 12, [4] = 40, [5] = 150, [6] = 300, [7] = 800, [8] = 2000 },
+    pet = { [1] = 10, [2] = 30, [3] = 100, [4] = 400, [5] = 1500, [6] = 5000 },
+    char = { [1] = 5, [2] = 15, [3] = 60, [4] = 200, [5] = 800, [6] = 3000, [7] = 6000 },
+    egg = 12,
+}
+
 local Trade = {
     room = nil,
     roomId = 0,
