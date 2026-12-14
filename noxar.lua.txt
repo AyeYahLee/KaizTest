@@ -8623,14 +8623,31 @@ local Tabs = {
 
 Window:SelectTab(1)
 
+-- Tabs are queued and built across frames: creating the whole UI in one
+-- uninterrupted run exceeds Roblox's ~15s script timeout (freeze + kill).
+local uiBuildQueue = {}
 local function buildTab(name, fn)
-    local ok, err = pcall(fn)
-    if not ok then
-        warn("[Noxar] Tab build error (" .. tostring(name) .. "): " .. tostring(err))
-        pcall(function()
-            Ui.notify("UI Build Error", tostring(name) .. ": " .. tostring(err), 10)
-        end)
-    end
+    table.insert(uiBuildQueue, { name = name, fn = fn })
+end
+
+local function runUiBuildQueue()
+    task.spawn(function()
+        -- Let the main chunk finish (bootstrap, update loop) before any UI work.
+        task.wait(0.1)
+        for i, job in ipairs(uiBuildQueue) do
+            local ok, err = pcall(job.fn)
+            if not ok then
+                warn("[Noxar] Tab build error (" .. tostring(job.name) .. "): " .. tostring(err))
+                pcall(function()
+                    Ui.notify("UI Build Error", tostring(job.name) .. ": " .. tostring(err), 10)
+                end)
+            end
+            -- Yield every tab so execution time never accumulates to the timeout.
+            task.wait(0.05)
+        end
+        table.clear(uiBuildQueue)
+        Ui.notify("Noxar", "UI ready. Features 2-9 loaded.", 5)
+    end)
 end
 
 --====================================================--
@@ -10922,4 +10939,6 @@ task.spawn(function()
     end
 end)
 
-Ui.notify("Noxar", "Loaded. Features 2-9 ready.", 5)
+-- Features are live now; build the UI in the background without freezing.
+Ui.notify("Noxar", "Loaded. Building UI...", 5)
+runUiBuildQueue()
