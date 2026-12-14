@@ -128,6 +128,7 @@ local Settings = {
     TargetFocus = "Switch",
     TargetRecheck = 2,
     ModeSpeeds = { Infinite = 3, Story = 3, Raid = 3, Rush = 3, Boss = 3 },
+    BattleSpeed = 2,
     ReturnFrom = { "Story", "Raid", "Boss Rush", "Elemental Rush", "Dungeon", "Guild Boss" },
     ReturnDelay = 3,
     ClosePopups = { "Result Screens", "Secret Fighter", "Offline Loot", "Loot Bags" },
@@ -263,6 +264,20 @@ local Settings = {
     TradeCharElements = {},
     TradeCharClasses = {},
     TradeEggTypes = {},
+    TradeGear = false,
+    TradePets = false,
+    TradeChars = false,
+    TradeEggs = false,
+    TradeAutoAsk = false,
+    TradeAutoOffer = false,
+    TradeAutoReady = false,
+    TradeAutoAccept = false,
+    TradeDeclineOthers = false,
+    TradeKeepBestGear = true,
+    TradeKeepBestPet = true,
+    TradeKeepStarPet = true,
+    TradeKeepShinyPet = true,
+    FarmWave1Active = false,
     GearByRole = true,
     ShinyRarities = { [2] = true, [3] = true, [4] = true },
     SummonStopRule = "None",
@@ -954,6 +969,10 @@ end
 -- With strict = true it returns nil when the picked modes have nothing left to do.
 function Story.target(strict)
     local diffs = Settings.StoryDiffs
+    if type(diffs) ~= "table" or #diffs == 0 then
+        diffs = { 1 }
+        Settings.StoryDiffs = diffs
+    end
     if Pick.has(Settings.StoryModes, "Next uncleared") then
         for _, diff in ipairs(diffs) do
             if not Story.cleared(diff) then
@@ -962,7 +981,7 @@ function Story.target(strict)
         end
     end
     if Pick.has(Settings.StoryModes, "Repeat stage") then
-        return diffs[#diffs], Settings.RepeatStage, true
+        return diffs[#diffs], tonumber(Settings.RepeatStage) or 1, true
     end
     if strict then
         return nil
@@ -1025,8 +1044,8 @@ onRemote("Battle", function(kind, payload)
 end)
 
 function Story.startSpeedrun(chapter, diff)
-    local ch = math.max(1, tonumber(chapter) or Settings.RepeatChapter or 1)
-    local d = tonumber(diff) or (Settings.StoryDiffs and Settings.StoryDiffs[1]) or 1
+    local ch = math.max(1, tonumber(chapter) or tonumber(Settings.RepeatChapter) or 1)
+    local d = tonumber(diff) or (Settings.StoryDiffs and tonumber(Settings.StoryDiffs[1])) or 1
     local startStage = (ch - 1) * Story.perChapter() + 1
     if Activity and Activity.leaveAll then
         Activity.leaveAll()
@@ -1253,6 +1272,10 @@ function Activity.story()
         return
     end
     local diff, stage, repeating = Story.target()
+    if not diff or not stage then
+        Activity.status = "Story: no difficulty/stage selected"
+        return
+    end
     local key = diff .. ":" .. stage
     if repeating and State.inStory and Activity.storyKey ~= key then
         Activity.leaveStory()
@@ -1348,6 +1371,25 @@ function Activity.leaveFinished(target, force)
 end
 function Activity.raid()
     local bosses, diffs = Settings.RaidBosses, Settings.RaidDiffs
+    -- Accept both numeric diffs (UI default) and name strings (legacy/GemFarm) and normalize to numbers.
+    local normalized = {}
+    for _, d in ipairs(diffs) do
+        local n = tonumber(d)
+        if not n then
+            n = Pick.raidDiffs[tostring(d)]
+        end
+        if n then
+            table.insert(normalized, n)
+        end
+    end
+    if #normalized > 0 then
+        diffs = normalized
+        Settings.RaidDiffs = normalized
+    end
+    if #bosses == 0 then
+        bosses = { "raid_gun" }
+        Settings.RaidBosses = bosses
+    end
     local combos = #bosses * #diffs
     local single = not Hub.Kaitun and #Activity.selected <= 1
     if State.battleKind == "raid" and os.clock() - State.lastBattle < 45 then
@@ -3602,7 +3644,7 @@ function GemFarm.stepScrolls()
         if os.clock() >= (Activity.raidPauseUntil or 0) then
             GemFarm.mode = "scroll_raid"
             GemFarm.target = nil
-            Settings.RaidDiffs = { "Abyss", "Nightmare" }
+            Settings.RaidDiffs = { Pick.raidDiffs.Abyss, Pick.raidDiffs.Nightmare }
             if #(Settings.RaidBosses or {}) == 0 then Settings.RaidBosses = { "raid_gun" } end
             setScrollInfo("Scrolls: Raid", "Abyss / Nightmare Raid", "+4L (Abyss) / +2L (Nightmare)", "Fastest repeatable L Scroll")
             Activity.raid()
@@ -3646,7 +3688,7 @@ function GemFarm.stepScrolls()
             return
         elseif os.clock() >= (Activity.raidPauseUntil or 0) then
             GemFarm.mode = "scroll_raid"
-            Settings.RaidDiffs = { "Normal" }
+            Settings.RaidDiffs = { Pick.raidDiffs.Normal }
             if #(Settings.RaidBosses or {}) == 0 then Settings.RaidBosses = { "raid_gun" } end
             setScrollInfo("Scrolls: Raid (Normal)", "Normal Raid", "+2M per clear", "Raid M Scroll farm")
             Activity.raid()
@@ -5323,6 +5365,7 @@ addFeature("UnlockPasses", {
     end,
 })
 local Extra = { last = "idle", guildAt = 0, eatAt = 0 }
+local GuildStatus = { last = "idle" }
 Hub.Extra = Extra
 
 function Extra.finishTutorial()
@@ -6989,7 +7032,10 @@ addFeature("AutoGuildBoss", {
         local data = State.data
         if not (data.guild and data.guild ~= "") then return end
         local res = Net.call("Guild", "bossstart")
-        if res and res.ok then Extra.last = "Guild Boss started" end
+        if res and res.ok then
+            Extra.last = "Guild Boss started"
+            GuildStatus.last = "Guild Boss started"
+        end
     end,
 })
 
@@ -7018,6 +7064,7 @@ addFeature("AutoGuild", {
             end
         end
         Extra.last = "Guild synced"
+        GuildStatus.last = "Guild synced " .. os.date("%H:%M")
     end,
 })
 
@@ -7032,6 +7079,7 @@ addFeature("AutoTavern", {
                 if run.left <= 0 then
                     Net.call("Tavern", "collect", run.slot)
                     Extra.last = "Collected tavern quest"
+                    GuildStatus.last = "Collected tavern quest"
                 end
             end
         end
@@ -8575,10 +8623,20 @@ local Tabs = {
 
 Window:SelectTab(1)
 
+local function buildTab(name, fn)
+    local ok, err = pcall(fn)
+    if not ok then
+        warn("[Noxar] Tab build error (" .. tostring(name) .. "): " .. tostring(err))
+        pcall(function()
+            Ui.notify("UI Build Error", tostring(name) .. ": " .. tostring(err), 10)
+        end)
+    end
+end
+
 --====================================================--
 -- MAIN (Feature 2): Farm Focus + Activity Controllers --
 --====================================================--
-do
+buildTab("Main", function()
     local farmSec = Tabs.Main:Section({ Title = "Auto Farm Focus", Icon = "target", Opened = true })
 
     Ui.label(farmSec, "gemfarm", "Farm Status", "Gems: idle")
@@ -8712,20 +8770,19 @@ do
 
     storySec:Dropdown({
         Title = "Difficulty",
-        Desc = "Picked difficulties are cleared from lowest up.",
-        Values = { "Easy", "Medium", "Hard", "Nightmare" },
-        Value = { "Easy" },
+        Desc = "Picked difficulties are cleared from the lowest up.",
+        Values = { "Normal", "Hard", "Nightmare", "Abyss" },
+        Value = { "Normal" },
         Multi = true,
         Callback = function(v)
-            Settings.StoryDiffs = Pick.numbers(v, { Easy = 1, Medium = 2, Hard = 3, Nightmare = 4 }, { 1 })
-            Story.updateRepeatStage()
+            Settings.StoryDiffs = Pick.numbers(v, Pick.storyDiffs, { 1 })
         end,
     })
 
     storySec:Dropdown({
         Title = "Story Mode",
-        Desc = "Next uncleared, Repeat Stage, or Full Clear.",
-        Values = { "Next uncleared", "Repeat Stage", "Full Clear" },
+        Desc = "Pick both to clear everything first, then farm the repeat stage.",
+        Values = { "Next uncleared", "Repeat stage" },
         Value = Settings.StoryModes,
         Multi = true,
         Callback = function(v)
@@ -8733,28 +8790,24 @@ do
         end,
     })
 
-    local repeatNames = {}
-    for i = 1, math.max(1, Story.chapters()) do
-        table.insert(repeatNames, "Chapter " .. i)
-    end
-
+    local chapterList, chapterIdMap = Story.chapters()
+    local defaultChapter = chapterList[1] or "1. Chapter 1"
     storySec:Dropdown({
-        Title = "Repeat Chapter",
-        Desc = "Chapter used when Story Mode includes Repeat Stage.",
-        Values = repeatNames,
-        Value = "Chapter " .. tostring(Settings.RepeatChapter or 1),
+        Title = "Repeat Map / Chapter",
+        Values = chapterList,
+        Value = defaultChapter,
+        SearchBarEnabled = true,
         Callback = function(v)
-            local picked = Pick.list(v, { "Chapter 1" })[1]
-            Settings.RepeatChapter = math.clamp(tonumber(tostring(picked):match("%d+")) or 1, 1, math.max(1, Story.chapters()))
+            local picked = Pick.list(v, { defaultChapter })[1]
+            Settings.RepeatChapter = chapterIdMap[picked] or tonumber(tostring(picked):match("^(%d+)")) or 1
             Story.updateRepeatStage()
         end,
     })
 
     storySec:Slider({
-        Title = "Repeat Stage (within chapter)",
-        Desc = "Stage 1-10 inside the selected chapter.",
+        Title = "Repeat Stage",
         Step = 1,
-        Value = { Min = 1, Max = 10, Default = Settings.RepeatChapterStage or 1 },
+        Value = { Min = 1, Max = math.max(1, Story.perChapter()), Default = 1 },
         Callback = function(v)
             Settings.RepeatChapterStage = math.floor(v)
             Story.updateRepeatStage()
@@ -8762,48 +8815,43 @@ do
     })
 
     storySec:Button({
-        Title = "Start Speedrun Story",
-        Desc = "Starts story from selected repeat chapter/stage settings.",
+        Title = "Start Chapter Speedrun",
+        Desc = "Starts a Chapter Speedrun on the picked Repeat Map / Chapter & first selected Difficulty.",
         Callback = function()
             task.spawn(function()
-                local stage = ((Settings.RepeatChapter - 1) * 10) + Settings.RepeatChapterStage
-                Story.startSpeedrun(stage, Settings.StoryDiffs[1] or 1)
+                local res, msg = Story.startSpeedrun(Settings.RepeatChapter, (Settings.StoryDiffs or { 1 })[1])
+                if res and res.ok then
+                    Ui.notify("Speedrun", "Started Chapter " .. tostring(Settings.RepeatChapter or 1) .. " Speedrun!")
+                else
+                    Ui.notify("Speedrun", tostring((res and res.msg) or msg or "Failed to start speedrun"))
+                end
             end)
         end,
     })
 
     local raidSec = Tabs.Main:Section({ Title = "Raid Controller", Icon = "skull", Opened = false })
 
-    local raidNames = {}
-    local raidBossMap = {}
-    for _, def in ipairs(Game.Raid and Game.Raid.Bosses or {}) do
-        local name = def.name or def.id
-        table.insert(raidNames, name)
-        raidBossMap[name] = def.id
+    local raidBosses = {}
+    for _, key in ipairs((Game.Raid and Game.Raid.List) or { "raid_gun" }) do
+        table.insert(raidBosses, key)
     end
-    if #raidNames == 0 then raidNames = { "raid_gun" } end
+    if #raidBosses == 0 then raidBosses = { "raid_gun" } end
 
     raidSec:Dropdown({
-        Title = "Raid Bosses",
-        Desc = "Bosses Auto Activity can run when Raid is selected.",
-        Values = raidNames,
-        Value = raidNames,
+        Title = "Raid Boss",
+        Desc = "Several bosses can be selected; the script will rotate through them.",
+        Values = raidBosses,
+        Value = { raidBosses[1] },
         Multi = true,
         Callback = function(v)
-            local picks = Pick.list(v)
-            local ids = {}
-            for _, name in ipairs(picks) do
-                table.insert(ids, raidBossMap[name] or name)
-            end
-            Settings.RaidBosses = #ids > 0 and ids or Settings.RaidBosses
+            Settings.RaidBosses = Pick.list(v, { raidBosses[1] })
         end,
     })
 
     raidSec:Dropdown({
-        Title = "Raid Difficulties",
-        Desc = "Raid difficulties to attempt.",
-        Values = { "Easy", "Medium", "Hard", "Nightmare", "Insane", "Crazy", "Impossible" },
-        Value = { "Easy" },
+        Title = "Raid Difficulty",
+        Values = { "Normal", "Nightmare", "Abyss" },
+        Value = { "Normal" },
         Multi = true,
         Callback = function(v)
             Settings.RaidDiffs = Pick.numbers(v, Pick.raidDiffs, { 1 })
@@ -8812,103 +8860,86 @@ do
 
     local rushSec = Tabs.Main:Section({ Title = "Boss Rush Controller", Icon = "flame", Opened = false })
 
-    local rushNames = { "All" }
-    local rushMap = { All = "All" }
-    for _, def in ipairs(Game.BossRush and Game.BossRush.Rushes or {}) do
-        local name = def.name or def.id
-        table.insert(rushNames, name)
-        rushMap[name] = def.id
+    local rushList, rushIdMap = {}, {}
+    for _, def in ipairs((Game.BossRush and Game.BossRush.Rushes) or {}) do
+        local label = tostring(def.name or def.id)
+        table.insert(rushList, label)
+        rushIdMap[label] = def.id
     end
+    if #rushList == 0 then
+        rushList = { "TAILED BEAST RUSH" }
+        rushIdMap["TAILED BEAST RUSH"] = "bijuu"
+    end
+
     rushSec:Dropdown({
-        Title = "Rushes",
-        Desc = "Which rush queues to run.",
-        Values = rushNames,
-        Value = { rushNames[2] or "All" },
+        Title = "Boss Rush",
+        Desc = "Picked rushes run in order. A rush that is too strong for your team is skipped.",
+        Values = rushList,
+        Value = { rushList[1] },
         Multi = true,
         Callback = function(v)
-            local picks = Pick.list(v, { "All" })
-            local ids = {}
-            for _, name in ipairs(picks) do
-                local id = rushMap[name] or name
-                if id == "All" then
-                    ids = { "All" }
-                    break
-                end
-                table.insert(ids, id)
+            local pickedIds = {}
+            for _, label in ipairs(Pick.list(v, { rushList[1] })) do
+                table.insert(pickedIds, rushIdMap[label] or label)
             end
-            Settings.RushIds = ids
+            Settings.RushIds = #pickedIds > 0 and pickedIds or { rushIdMap[rushList[1]] or "bijuu" }
         end,
     })
 
-    local rushBossNames = { "All" }
-    local rushBossMap = { All = "All" }
-    for _, def in ipairs(Game.BossRush and Game.BossRush.Bosses or {}) do
-        local name = def.name or def.id
-        table.insert(rushBossNames, name)
-        rushBossMap[name] = def.id
+    local rushBossList = { "All" }
+    local firstRushId = rushIdMap[rushList[1]] or "bijuu"
+    local firstRush = Game.BossRush and Game.BossRush.Rush and Game.BossRush.Rush(firstRushId)
+    for index, bossId in ipairs((firstRush and firstRush.bosses) or {}) do
+        local boss = Game.BossRush and Game.BossRush.Bosses and Game.BossRush.Bosses[bossId]
+        table.insert(rushBossList, index .. ". " .. tostring((boss and boss.name) or bossId))
     end
+
     rushSec:Dropdown({
-        Title = "Bosses",
-        Desc = "Boss filter inside rush selection.",
-        Values = rushBossNames,
+        Title = "Boss To Reach",
+        Desc = "The rush starts at boss 1. It stops (quit and bank) after the highest boss you pick. All = fight every boss.",
+        Values = rushBossList,
         Value = { "All" },
         Multi = true,
         Callback = function(v)
-            local picks = Pick.list(v, { "All" })
-            local ids = {}
-            for _, name in ipairs(picks) do
-                local id = rushBossMap[name] or name
-                if id == "All" then ids = { "All" } break end
-                table.insert(ids, id)
-            end
-            Settings.RushBosses = ids
+            Settings.RushBosses = Pick.list(v, { "All" })
         end,
     })
 
     rushSec:Toggle({
-        Title = "Smart Rush Selection",
-        Desc = "Use smarter rush targeting logic.",
+        Title = "Quit And Bank When Too Weak",
+        Desc = "After each boss win, checks your team power against the next boss. Too weak = bank rewards instead of risking them.",
         Value = Settings.RushSmart,
-        Callback = function(v) Settings.RushSmart = v == true end,
+        Callback = function(on) Settings.RushSmart = on == true end,
     })
 
     local elemSec = Tabs.Main:Section({ Title = "Elemental Rush Controller", Icon = "zap", Opened = false })
 
-    local elemNames = {}
-    local elemMap = {}
-    for _, def in ipairs(Game.ElemRush and Game.ElemRush.Rushes or {}) do
-        local name = def.name or def.id
-        table.insert(elemNames, name)
-        elemMap[name] = def.id
-    end
-    if #elemNames == 0 then elemNames = { "er_puck" } end
+    local elemList = (Game.ElemRush and Game.ElemRush.List) or { "er_puck", "er_ifrit", "er_adam", "er_guanyin", "er_statue" }
+    if #elemList == 0 then elemList = { "er_puck" } end
 
     elemSec:Dropdown({
-        Title = "Elemental Bosses",
-        Desc = "Which elemental rush bosses to run.",
-        Values = elemNames,
-        Value = { elemNames[1] },
+        Title = "Elemental Boss",
+        Desc = "Moves to the next picked boss when daily wins run out.",
+        Values = elemList,
+        Value = { elemList[1] },
         Multi = true,
         Callback = function(v)
-            local picks = Pick.list(v)
-            local ids = {}
-            for _, name in ipairs(picks) do table.insert(ids, elemMap[name] or name) end
-            Settings.ElemBosses = #ids > 0 and ids or Settings.ElemBosses
+            Settings.ElemBosses = Pick.list(v, { elemList[1] })
         end,
     })
 
     elemSec:Toggle({
-        Title = "Auto Build Elemental Team",
-        Desc = "Builds a team using allowed elements for the selected boss.",
+        Title = "Build Element Team (Slot 4)",
+        Desc = "Before every Elemental Rush fight, builds the strongest team that fits the boss's element rule.",
         Value = Settings.ElemBuildTeam,
-        Callback = function(v) Settings.ElemBuildTeam = v == true end,
+        Callback = function(on) Settings.ElemBuildTeam = on == true end,
     })
 
     elemSec:Toggle({
-        Title = "Auto Equip Elemental Gear",
-        Desc = "Equips suitable gear for elemental rush setup.",
+        Title = "Gear For The Boss Team",
+        Desc = "Also equips fitting gear for that team.",
         Value = Settings.ElemGear,
-        Callback = function(v) Settings.ElemGear = v == true end,
+        Callback = function(on) Settings.ElemGear = on == true end,
     })
 
     elemSec:Button({
@@ -8916,8 +8947,9 @@ do
         Desc = "Builds/equips now (based on settings).",
         Callback = function()
             task.spawn(function()
-                Activity.buildElemTeam(Activity.elemBoss() or Settings.ElemBosses[1], Settings.ElemGear)
-                Ui.notify("Elemental Rush", "Preparation attempted.")
+                local boss = Activity.elemBoss and Activity.elemBoss() or Settings.ElemBosses[1]
+                Activity.buildElemTeam(boss, Settings.ElemGear)
+                Ui.notify("Elemental Rush", "Preparation attempted for " .. tostring(boss))
             end)
         end,
     })
@@ -8952,19 +8984,19 @@ do
     dgSec:Toggle({ Title = "Auto Chest", Value = Settings.DungeonAutoChest, Callback = function(v) Settings.DungeonAutoChest = v == true end })
     dgSec:Button({ Title = "Start Dungeon", Callback = function() task.spawn(Activity.dungeon) end })
     dgSec:Button({ Title = "Leave Dungeon", Callback = function() task.spawn(Activity.leaveAll) end })
-end
+end)
 
 --==============================================--
 -- BATTLE (Feature 3): Combat / Target / Revive --
 --==============================================--
-do
+buildTab("Battle", function()
     local battleSec = Tabs.Battle:Section({ Title = "Battle Controller", Icon = "swords", Opened = true })
     Ui.label(battleSec, "battleextra", "Battle Status", "Revive: idle\nTarget: idle\nMode: -")
 
     battleSec:Toggle({
         Title = "Auto Battle",
         Desc = "Turns the game's auto battle on.",
-        Value = false,
+        Value = true,
         Callback = Ui.toggle("AutoBattle"),
     })
 
@@ -9134,6 +9166,32 @@ do
         Callback = function(v) Settings.TargetRecheck = math.floor(v) end,
     })
 
+    reviveSec:Dropdown({
+        Title = "Battle Speed",
+        Desc = "3x needs the 3x Speed gamepass (the game checks it).",
+        Values = { "1x", "2x", "3x" },
+        Value = tostring(tonumber(Settings.BattleSpeed) or 2) .. "x",
+        Callback = function(value)
+            Settings.BattleSpeed = tonumber(tostring(value or "2x"):match("%d+")) or 2
+            Net.setting("speed", Settings.BattleSpeed)
+            if Settings.BattleSpeed == 3 then
+                task.delay(2.5, function()
+                    if tonumber(State.get("speed", 0)) ~= 3 then
+                        Ui.notify("Battle Speed", "3x needs the 3x Speed gamepass, the game kept " .. tostring(State.get("speed", 2)) .. "x")
+                    end
+                end)
+            end
+        end,
+    })
+
+    reviveSec:Button({
+        Title = "Spawn Training Dummy",
+        Callback = function()
+            local res, msg = Net.call("Social", "dummy")
+            Ui.notify("Training Dummy", (res and res.ok) and "Training Dummy started!" or tostring(msg or "Unavailable"))
+        end,
+    })
+
     local modeSec = Tabs.Battle:Section({ Title = "Mode Speed & Return Controller", Icon = "gauge", Opened = false })
 
     modeSec:Toggle({
@@ -9198,12 +9256,12 @@ do
         Value = false,
         Callback = Ui.toggle("ClosePopups"),
     })
-end
+end)
 
 --======================================================--
 -- CHARACTER (Feature 4): Team / Progression / Upgrades --
 --======================================================--
-do
+buildTab("Character", function()
     local teamSec = Tabs.Character:Section({ Title = "Team Builder Controller", Icon = "users", Opened = true })
     Ui.label(teamSec, "units", "Fighters: idle")
 
@@ -9318,11 +9376,13 @@ do
     evolveSec:Button({ Title = "Evolve All Now", Callback = function() task.spawn(Units.evolveAll) end })
 
     local awakenSec = Tabs.Character:Section({ Title = "Awakening Controller", Icon = "sun", Opened = false })
+    Ui.label(awakenSec, "growth_awaken", "Awakening: idle")
     awakenSec:Toggle({ Title = "Auto Awakening (feature)", Desc = "Runs awakening logic via Growth system (if enabled in feature set).", Value = false, Callback = Ui.toggle("AutoAwaken") })
     awakenSec:Toggle({ Title = "Feed Scrolls During Awaken", Value = Settings.AwakenFeed, Callback = function(v) Settings.AwakenFeed = v == true end })
     awakenSec:Toggle({ Title = "Craft Medals During Awaken", Value = Settings.AwakenMedals, Callback = function(v) Settings.AwakenMedals = v == true end })
 
     local gradeSec = Tabs.Character:Section({ Title = "Grade Up Controller", Icon = "arrow-up-circle", Opened = false })
+    Ui.label(gradeSec, "growth_grade", "Grade Up: idle")
     gradeSec:Dropdown({
         Title = "Grade Scope",
         Values = { "All Owned", "Team Equipped" },
@@ -9355,7 +9415,7 @@ do
     bondSec:Button({ Title = "Bond Now", Callback = function() task.spawn(function() Growth.bond(true) end) end })
 
     local crestSec = Tabs.Character:Section({ Title = "Crest Controller", Icon = "badge", Opened = false })
-    Ui.label(crestSec, "growth_crests", "Crests: idle")
+    Ui.label(crestSec, "growth_crest", "Crests: idle")
     crestSec:Toggle({ Title = "Auto Crests", Value = false, Callback = Ui.toggle("AutoCrests") })
     crestSec:Dropdown({
         Title = "Crest Target Rarity",
@@ -9386,7 +9446,26 @@ do
         Value = { Min = 0, Max = 2, Default = Settings.CrestRollDelay or 0.25 },
         Callback = function(v) Settings.CrestRollDelay = tonumber(v) or 0.25 end,
     })
-end
+
+    local slotSec = Tabs.Character:Section({ Title = "Team Slot Controller", Icon = "layers", Opened = false })
+    slotSec:Toggle({
+        Title = "Auto Team Slot Per Mode",
+        Desc = "Switches your active Team Slot automatically based on the mode you are playing.",
+        Value = false,
+        Callback = Ui.toggle("AutoTeamSlot"),
+    })
+    local slotOpts = { "Keep", "Slot 1", "Slot 2", "Slot 3", "Slot 4", "Slot 5" }
+    for _, group in ipairs({ "Infinite", "Story", "Raid", "Rush", "Boss" }) do
+        slotSec:Dropdown({
+            Title = group == "Boss" and "World / Guild Boss Slot" or (group .. " Slot"),
+            Values = slotOpts,
+            Value = Settings.ModeTeamSlots[group] or "Keep",
+            Callback = function(v)
+                Settings.ModeTeamSlots[group] = Pick.list(v, { "Keep" })[1]
+            end,
+        })
+    end
+end)
 
 -- Extra feature registrations (not present in original as named features)
 if not Hub.Features.AutoAwaken then
@@ -9399,7 +9478,7 @@ end
 --==============================================--
 -- GEAR (Feature 5): Equip / Upgrade / Economy  --
 --==============================================--
-do
+buildTab("Gear", function()
     local gearSec = Tabs.Gear:Section({ Title = "Gear Equip & Upgrade", Icon = "shield", Opened = true })
     Ui.label(gearSec, "extra", "Gear & Pets: idle")
 
@@ -9536,17 +9615,22 @@ do
         Callback = function(v) Settings.DropKeepTiers = Pick.keyset(Pick.list(v, { "S", "A" })) end,
     })
     dropSec:Button({ Title = "Sell Drops Now", Callback = function() task.spawn(function() Growth.dropSell(true) end) end })
-end
+end)
 
 --==============================================================--
 -- GACHA (Feature 6): Summon / Eggs / Pets / Capsules / Mythic  --
 --==============================================================--
-do
+buildTab("Gacha", function()
     local summonSec = Tabs.Gacha:Section({ Title = "Summon Controller", Icon = "ticket", Opened = true })
     Ui.label(summonSec, "summon", "Summon: idle")
 
     summonSec:Toggle({ Title = "Auto Summon", Value = false, Callback = Ui.toggle("AutoSummon") })
-    summonSec:Toggle({ Title = "Auto Free Summon", Value = false, Callback = Ui.toggle("FreeSummon") })
+    summonSec:Toggle({ Title = "Auto Free Summon", Value = true, Callback = Ui.toggle("FreeSummon") })
+    summonSec:Toggle({
+        Title = "Skip Summon Animation",
+        Value = true,
+        Callback = function(on) Net.option("skipSummon", on == true) end,
+    })
 
     summonSec:Dropdown({
         Title = "Banners",
@@ -9723,12 +9807,12 @@ do
         Value = { Min = 0, Max = 10000, Default = Settings.MythicReserve or 0 },
         Callback = function(v) Settings.MythicReserve = math.floor(v) end,
     })
-end
+end)
 
 --====================================--
 -- PVP (Feature 7): Duel / Arena      --
 --====================================--
-do
+buildTab("PvP", function()
     local duelSec = Tabs.PvP:Section({ Title = "Duel Controller", Icon = "swords", Opened = true })
     Ui.label(duelSec, "duel", "Duel: idle")
 
@@ -9873,7 +9957,7 @@ do
 
     arenaSec:Toggle({ Title = "Auto Leave Arena", Value = Settings.ArenaAutoLeave, Callback = function(v) Settings.ArenaAutoLeave = v == true end })
     arenaSec:Toggle({ Title = "Use Duel Team For Arena", Value = Settings.ArenaUseDuelTeam, Callback = function(v) Settings.ArenaUseDuelTeam = v == true end })
-end
+end)
 if not Hub.Features.AutoDuel then
     addFeature("AutoDuel", { Interval = 5, Step = Duel.challengeAll })
 end
@@ -9881,7 +9965,7 @@ end
 --====================================--
 -- TRADE (Feature 7): Trading         --
 --====================================--
-do
+buildTab("Trade", function()
     local tradeSec = Tabs.Trade:Section({ Title = "Trade Controller", Icon = "arrow-left-right", Opened = true })
     Ui.label(tradeSec, "tradehistory", "Trade History", "No trades yet")
     local tradePanel = tradeSec:Paragraph({ Title = "Trade Status", Desc = "Idle" })
@@ -10039,21 +10123,21 @@ do
             Ui.notify("Trade Plan", table.concat(lines, " | "), 5)
         end,
     })
-end
+end)
 
 --====================================--
 -- AUCTION (Feature 7): Auction House --
 --====================================--
-do
-    if not Hub.Features.AutoAuction then
-        addFeature("AutoAuction", {
-            Interval = 5,
-            Step = function()
-                AuctionHouse.stepAuto()
-            end,
-        })
-    end
+if not Hub.Features.AutoAuction then
+    addFeature("AutoAuction", {
+        Interval = 5,
+        Step = function()
+            AuctionHouse.stepAuto()
+        end,
+    })
+end
 
+buildTab("Auction", function()
     local browseSec = Tabs.Auction:Section({ Title = "Browse & Bid", Icon = "search", Opened = true })
     Ui.label(browseSec, "auction", "Auction Status", "Auction: idle")
 
@@ -10174,6 +10258,7 @@ do
     local myListDd
     local selectedSellable = nil
     local selectedMyListing = nil
+    local pickedSell = {}
 
     local function refreshSellables()
         local labels = AuctionHouse.getSellables()
@@ -10188,24 +10273,145 @@ do
         return labels
     end
 
+    -- Multi-select: keep picks that are currently on auction even if they vanish from the bag list.
     sellableDd = sellSec:Dropdown({
-        Title = "Sellable Items",
+        Title = "Items To Sell",
+        Desc = "Pick one or more. Auto List sells them one after another.",
         Values = {},
-        Value = nil,
+        Value = {},
+        Multi = true,
         SearchBarEnabled = true,
-        Callback = function(v) selectedSellable = Pick.list(v, { "" })[1] end,
+        Callback = function(v)
+            local chosen = Pick.list(v)
+            local previous = pickedSell
+            pickedSell = {}
+            if #chosen > 0 then
+                local visible = {}
+                for _, entry in ipairs(AuctionHouse.sellables or {}) do visible[entry.key] = true end
+                for key in pairs(previous) do
+                    if not visible[key] then pickedSell[key] = true end
+                end
+            end
+            for _, label in ipairs(chosen) do
+                local entry = AuctionHouse.sellableMap and AuctionHouse.sellableMap[label]
+                if entry then pickedSell[entry.key] = true end
+            end
+        end,
     })
     sellSec:Button({ Title = "Refresh Sellables", Callback = function() task.spawn(refreshSellables) end })
+
+    sellSec:Input({
+        Title = "Quantity (Stack Items)",
+        Placeholder = "1",
+        Value = tostring(AuctionHouse.sellQty or 1),
+        Callback = function(text)
+            local n = tonumber(text)
+            if n and n >= 1 then AuctionHouse.sellQty = math.floor(n) end
+        end,
+    })
+    sellSec:Input({
+        Title = "Starting Price (Gems)",
+        Placeholder = "1000",
+        Value = tostring(AuctionHouse.sellPrice or 1000),
+        Callback = function(text)
+            local n = tonumber(text)
+            if n and n >= 1 then AuctionHouse.sellPrice = math.floor(n) end
+        end,
+    })
+    sellSec:Input({
+        Title = "Buy Now Price (0 = Off)",
+        Placeholder = "0",
+        Value = tostring(AuctionHouse.sellBuyout or 0),
+        Callback = function(text)
+            local n = tonumber(text)
+            AuctionHouse.sellBuyout = (n and n > 0) and math.floor(n) or 0
+        end,
+    })
+    sellSec:Dropdown({
+        Title = "Duration",
+        Values = { "15M", "30M", "1H", "2H" },
+        Value = "1H",
+        Callback = function(value)
+            local v = Pick.list(value, { "1H" })[1]
+            AuctionHouse.sellHours = (v == "15M" and 0.25) or (v == "30M" and 0.5) or (v == "2H" and 2) or 1
+        end,
+    })
+
     sellSec:Button({
         Title = "List Selected (Auto Price)",
         Callback = function()
             task.spawn(function()
                 local entry = AuctionHouse.sellableMap and AuctionHouse.sellableMap[selectedSellable]
+                if not entry then
+                    -- fall back to the first multi-picked item
+                    for _, e in ipairs(AuctionHouse.sellables or {}) do
+                        if pickedSell[e.key] then entry = e break end
+                    end
+                end
                 if not entry then Ui.notify("Auction", "Select a sellable item first.") return end
                 local ok, msg = AuctionHouse.stepList(entry)
                 Ui.notify("Auction", msg or (ok and "Listed" or "List failed"))
                 refreshSellables()
                 refreshMine()
+            end)
+        end,
+    })
+
+    local autoListToggle
+    local autoListRun = 0
+    autoListToggle = sellSec:Toggle({
+        Title = "Auto List (AFK sell)",
+        Desc = "Lists the picked items one by one, retrying while the Auction House is full. Each listing costs a fee. Picks are remembered until you turn this off.",
+        Value = false,
+        Callback = function(on)
+            autoListRun = autoListRun + 1
+            if not on then return end
+            local run = autoListRun
+            local function stop(msg)
+                Ui.notify("Auction", msg, 4)
+                if autoListRun == run and autoListToggle and autoListToggle.Set then
+                    autoListRun = autoListRun + 1
+                    pcall(function() autoListToggle:Set(false) end)
+                end
+            end
+            local queue, queued = {}, {}
+            for _, label in ipairs(AuctionHouse.getSellables()) do
+                local entry = AuctionHouse.sellableMap[label]
+                if entry and pickedSell[entry.key] then
+                    table.insert(queue, entry.key)
+                    queued[entry.key] = true
+                end
+            end
+            for key in pairs(pickedSell) do
+                if not queued[key] then table.insert(queue, key) end
+            end
+            if #queue == 0 then
+                task.defer(stop, "Pick the items to sell first")
+                return
+            end
+            task.spawn(function()
+                local sold = 0
+                while autoListRun == run and Env.Root[Env.Key] == Hub do
+                    AuctionHouse.getSellables()
+                    local byKey = {}
+                    for _, candidate in ipairs(AuctionHouse.sellables or {}) do byKey[candidate.key] = candidate end
+                    local entry, at
+                    for index, key in ipairs(queue) do
+                        if byKey[key] then entry, at = byKey[key], index break end
+                    end
+                    if not entry then
+                        AuctionHouse.note = "Auto List: waiting for the picked item(s) to come back (" .. sold .. " put up)"
+                        task.wait(3)
+                    else
+                        local ran, state, msg = pcall(AuctionHouse.stepList, entry)
+                        if not ran then state, msg = false, tostring(state) end
+                        if autoListRun ~= run then break end
+                        AuctionHouse.note = "Auto List (" .. sold .. " up): " .. tostring(msg)
+                        if state then table.insert(queue, table.remove(queue, at)) end
+                        if state == "listed" then sold = sold + 1 end
+                        task.wait(state == "listed" and 5 or 2.2)
+                    end
+                end
             end)
         end,
     })
@@ -10240,12 +10446,12 @@ do
             end)
         end,
     })
-end
+end)
 
 --========================================================--
 -- WORLD (Feature 8): Guild / Tavern / Kitchen / Rewards  --
 --========================================================--
-do
+buildTab("World", function()
     local guildSec = Tabs.World:Section({ Title = "Guild & Tavern Controller", Icon = "castle", Opened = true })
     Ui.label(guildSec, "guild", "Guild: idle")
 
@@ -10312,9 +10518,17 @@ do
 
     local rewardSec = Tabs.World:Section({ Title = "Rewards Controller", Icon = "gift", Opened = false })
     Ui.label(rewardSec, "rewards", "Rewards: idle")
-    rewardSec:Toggle({ Title = "Auto Claim Rewards", Value = false, Callback = Ui.toggle("AutoClaim") })
+    rewardSec:Toggle({ Title = "Auto Claim Rewards", Value = true, Callback = Ui.toggle("AutoClaim") })
     rewardSec:Toggle({ Title = "Auto Open Bags", Value = false, Callback = Ui.toggle("AutoOpenBags") })
-    rewardSec:Button({ Title = "Claim All Rewards Now", Callback = function() task.spawn(Rewards.claimAll) end })
+    rewardSec:Button({
+        Title = "Claim All Rewards Now",
+        Callback = function()
+            task.spawn(function()
+                local gained = Rewards.claimAll()
+                Ui.notify("Rewards", tostring(gained or 0) .. " rewards claimed")
+            end)
+        end,
+    })
     rewardSec:Button({ Title = "Open Bags Now", Callback = function() task.spawn(function() Net.call("Bag", "openAll") end) end })
 
     local codeSec = Tabs.World:Section({ Title = "Code Controller", Icon = "ticket-percent", Opened = false })
@@ -10338,6 +10552,12 @@ do
     local worldSec = Tabs.World:Section({ Title = "World Boss / Secret / Tutorial", Icon = "globe", Opened = false })
     worldSec:Toggle({ Title = "Auto World Boss", Value = false, Callback = Ui.toggle("AutoWorldBoss") })
     worldSec:Toggle({ Title = "Auto Secret Boss", Value = false, Callback = Ui.toggle("AutoSecret") })
+    worldSec:Toggle({
+        Title = "Low Effects",
+        Desc = "Reduces in-game visual effects while farming.",
+        Value = false,
+        Callback = function(on) Net.option("fx", not on) end,
+    })
     worldSec:Toggle({ Title = "Auto Finish Tutorial", Value = false, Callback = Ui.toggle("AutoFinishTutorial") })
     worldSec:Button({
         Title = "Finish Tutorial Now",
@@ -10348,12 +10568,12 @@ do
             end)
         end,
     })
-end
+end)
 
 --==============================================--
 -- VISUALS (Feature 9): Skins / Cosmetics       --
 --==============================================--
-do
+buildTab("Visuals", function()
     local petSkinSec = Tabs.Visuals:Section({ Title = "Pet Skin Controller (Visual)", Icon = "paw-print", Opened = true })
     Ui.label(petSkinSec, "petskin", "Pet Skin: idle")
 
@@ -10446,12 +10666,12 @@ do
         Value = { Min = 50, Max = 200, Default = Settings.HeroSkinScale or 100 },
         Callback = function(v) Settings.HeroSkinScale = math.floor(v) end,
     })
-end
+end)
 
 --==============================================--
 -- MISC (Feature 9): Utility / Perf / Session   --
 --==============================================--
-do
+buildTab("Misc", function()
     local utilSec = Tabs.Misc:Section({ Title = "Utility Controller", Icon = "wrench", Opened = true })
 
     utilSec:Toggle({
@@ -10581,7 +10801,7 @@ do
             pcall(function() statsPara:SetDesc(table.concat(lines, "\n")) end)
         end
     }
-end
+end)
 
 --========================--
 -- UI Update / Unload     --
@@ -10638,6 +10858,7 @@ function Ui.update()
     end
 
     Ui.set("rewards", "Rewards: " .. tostring(Rewards.last or "idle"))
+    Ui.set("guild", "Guild: " .. tostring(GuildStatus.last or "idle"))
     Ui.set("extra", "Gear & Pets: " .. tostring(Extra.last or "idle"))
     Ui.set("battleextra", "Revive: " .. tostring(BattleExtra.reviveNote or "idle") .. "\nTarget: " .. tostring(BattleExtra.targetNote or "idle") .. "\nMode: " .. tostring(BattleExtra.mode and BattleExtra.mode() or "-") .. " | " .. tostring(BattleExtra.status or "idle"))
     Ui.set("petextra", "Pets & Mythic: " .. tostring(PetExtra.last or "idle") .. "\nMythic tokens: " .. tostring(State.get("mythicTokens", 0) or 0) .. " | Capsule tokens: " .. tostring(State.get("capSpins", 0) or 0) .. " | Revive tokens: " .. tostring(State.get("reviveTokens", 0) or 0))
@@ -10683,13 +10904,15 @@ end
 --========================--
 
 task.spawn(function()
-    -- Apply default toggles
-    if Settings.AntiAfk and Hub.Features.AntiAfk then
-        pcall(function() Hub.Features.AntiAfk.Enable() end)
+    -- Apply default toggles (same set the original enables on load)
+    for _, name in ipairs({ "AutoBattle", "FreeSummon", "AutoClaim", "AntiAfk", "UnlockPasses" }) do
+        local f = Hub.Features[name]
+        if f then pcall(f.Enable) end
     end
-    if Settings.UnlockPasses and Hub.Features.UnlockPasses then
-        pcall(function() Hub.Features.UnlockPasses.Enable() end)
-    end
+    pcall(function()
+        Net.setting("speed", tonumber(Settings.BattleSpeed) or 2)
+        Net.option("skipSummon", true)
+    end)
 end)
 
 task.spawn(function()
