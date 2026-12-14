@@ -44,6 +44,47 @@ do
         error("[Noxar] Failed to download WindUI: " .. tostring(src))
     end
 
+    -- Patch WindUI's font system: AddFontObject used to call UpdateFont which
+    -- re-created Font.new() for EVERY registered object on EVERY add (O(n^2)).
+    -- With hundreds of elements that meant tens of thousands of font loads and
+    -- multi-second main-thread freezes. Replace it with an O(1) cached assign.
+    local oldAdd = "function r.AddFontObject(u)\ntable.insert(r.FontObjects,u)\nr.UpdateFont(r.Font)\nend"
+    local newAdd = table.concat({
+        "function r.AddFontObject(u)",
+        "table.insert(r.FontObjects,u)",
+        "if r.Font then",
+        "local fc=r.FontCache",
+        "if not fc then fc={} r.FontCache=fc end",
+        "local k=r.Font..'\\0'..tostring(u.FontFace.Weight)..'\\0'..tostring(u.FontFace.Style)",
+        "local f=fc[k]",
+        "if not f then f=Font.new(r.Font,u.FontFace.Weight,u.FontFace.Style) fc[k]=f end",
+        "u.FontFace=f",
+        "end",
+        "end",
+    }, "\n")
+    local hitAdd = src:find(oldAdd, 1, true)
+    if hitAdd then
+        src = src:sub(1, hitAdd - 1) .. newAdd .. src:sub(hitAdd + #oldAdd)
+    else
+        warn("[Noxar] WindUI AddFontObject patch target not found (font perf patch skipped)")
+    end
+
+    -- Also clear the font cache when the theme font itself changes (SetFont).
+    local oldUpd = "function r.UpdateFont(u)\nr.Font=u\nfor v,x in next,r.FontObjects do\nx.FontFace=Font.new(u,x.FontFace.Weight,x.FontFace.Style)\nend\nend"
+    local newUpd = table.concat({
+        "function r.UpdateFont(u)",
+        "r.Font=u",
+        "r.FontCache=nil",
+        "for v,x in next,r.FontObjects do",
+        "x.FontFace=Font.new(u,x.FontFace.Weight,x.FontFace.Style)",
+        "end",
+        "end",
+    }, "\n")
+    local hitUpd = src:find(oldUpd, 1, true)
+    if hitUpd then
+        src = src:sub(1, hitUpd - 1) .. newUpd .. src:sub(hitUpd + #oldUpd)
+    end
+
     local fn, err = (loadstring or load)(src)
     if not fn then
         error("[Noxar] WindUI compile error: " .. tostring(err))
@@ -8623,29 +8664,49 @@ local Tabs = {
 
 Window:SelectTab(1)
 
--- Tabs are queued and built across frames: creating the whole UI in one
--- uninterrupted run exceeds Roblox's ~15s script timeout (freeze + kill).
+-- Tabs are built lazily: each tab's content is created the first time the
+-- user opens it. Building all 11 tabs eagerly (321+ elements, plus every
+-- dropdown's full option list) is what froze low-end devices on execute.
 local uiBuildQueue = {}
+local uiBuiltTabs = {}
 local function buildTab(name, fn)
     table.insert(uiBuildQueue, { name = name, fn = fn })
+end
+
+local function ensureTabBuilt(index)
+    if uiBuiltTabs[index] then return end
+    local job = uiBuildQueue[index]
+    if not job then return end
+    uiBuiltTabs[index] = true
+    local ok, err = pcall(job.fn)
+    if not ok then
+        warn("[Noxar] Tab build error (" .. tostring(job.name) .. "): " .. tostring(err))
+        pcall(function()
+            Ui.notify("UI Build Error", tostring(job.name) .. ": " .. tostring(err), 10)
+        end)
+    end
 end
 
 local function runUiBuildQueue()
     task.spawn(function()
         -- Let the main chunk finish (bootstrap, update loop) before any UI work.
         task.wait(0.1)
-        for i, job in ipairs(uiBuildQueue) do
-            local ok, err = pcall(job.fn)
-            if not ok then
-                warn("[Noxar] Tab build error (" .. tostring(job.name) .. "): " .. tostring(err))
-                pcall(function()
-                    Ui.notify("UI Build Error", tostring(job.name) .. ": " .. tostring(err), 10)
-                end)
+
+        -- Hook first so tab clicks during the initial build are not missed.
+        local tm = Window.TabModule
+        if tm and tm.SelectTab and not tm.__noxarLazyHook then
+            tm.__noxarLazyHook = true
+            local origSelect = tm.SelectTab
+            tm.SelectTab = function(self, index)
+                local result = origSelect(self, index)
+                task.spawn(ensureTabBuilt, index)
+                return result
             end
-            -- Yield every tab so execution time never accumulates to the timeout.
-            task.wait(0.05)
         end
-        table.clear(uiBuildQueue)
+
+        -- Build only the tab that is currently open (Main on first load).
+        ensureTabBuilt(Window.CurrentTab or 1)
+
         Ui.notify("Noxar", "UI ready. Features 2-9 loaded.", 5)
     end)
 end
@@ -8703,6 +8764,7 @@ buildTab("Main", function()
             setFocus(focus)
         end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     farmSec:Dropdown({
         Title = "XP Farm Waves",
@@ -8726,6 +8788,7 @@ buildTab("Main", function()
             GemFarm.mode = nil
         end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     farmSec:Dropdown({
         Title = "Scrolls To Farm",
@@ -8746,9 +8809,9 @@ buildTab("Main", function()
         Value = false,
         Callback = Ui.toggle("AutoFarmGems"),
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     local actSec = Tabs.Main:Section({ Title = "Activity Controller", Icon = "activity", Opened = true })
-    task.wait(0) -- yield: keep game responsive while UI builds
     Ui.label(actSec, "activity", "Activity Status", "Activity: idle")
     Ui.label(actSec, "priority", "Activity Order", "Priority: " .. table.concat(Activity.order and Activity.order() or Activity.options or {}, " > "))
 
@@ -8771,6 +8834,7 @@ buildTab("Main", function()
             setActivities(Activity.priority)
         end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     actSec:Toggle({
         Title = "Auto Activity",
@@ -8787,9 +8851,9 @@ buildTab("Main", function()
             task.spawn(Activity.leaveAll)
         end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     local storySec = Tabs.Main:Section({ Title = "Story Controller", Icon = "map", Opened = false })
-    task.wait(0) -- yield: keep game responsive while UI builds
 
     storySec:Dropdown({
         Title = "Difficulty",
@@ -8801,6 +8865,7 @@ buildTab("Main", function()
             Settings.StoryDiffs = Pick.numbers(v, Pick.storyDiffs, { 1 })
         end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     storySec:Dropdown({
         Title = "Story Mode",
@@ -8827,6 +8892,7 @@ buildTab("Main", function()
             Story.updateRepeatStage()
         end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     storySec:Slider({
         Title = "Repeat Stage",
@@ -8853,9 +8919,9 @@ buildTab("Main", function()
             end)
         end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     local raidSec = Tabs.Main:Section({ Title = "Raid Controller", Icon = "skull", Opened = false })
-    task.wait(0) -- yield: keep game responsive while UI builds
 
     local raidBosses = {}
     for _, key in ipairs((Game.Raid and Game.Raid.List) or { "raid_gun" }) do
@@ -8873,6 +8939,7 @@ buildTab("Main", function()
             Settings.RaidBosses = Pick.list(v, { raidBosses[1] })
         end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     raidSec:Dropdown({
         Title = "Raid Difficulty",
@@ -8932,6 +8999,7 @@ buildTab("Main", function()
             Settings.RushBosses = Pick.list(v, { "All" })
         end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     rushSec:Toggle({
         Title = "Quit And Bank When Too Weak",
@@ -8964,6 +9032,7 @@ buildTab("Main", function()
         Value = Settings.ElemBuildTeam,
         Callback = function(on) Settings.ElemBuildTeam = on == true end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     elemSec:Toggle({
         Title = "Gear For The Boss Team",
@@ -8984,15 +9053,16 @@ buildTab("Main", function()
             end)
         end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     local dgSec = Tabs.Main:Section({ Title = "Dungeon Controller", Icon = "castle", Opened = false })
-    task.wait(0) -- yield: keep game responsive while UI builds
     dgSec:Toggle({
         Title = "Auto Dungeon Play",
         Desc = "Automatically handles dungeon turns/choices while dungeon is active.",
         Value = Settings.AutoDungeonPlay,
         Callback = function(v) Settings.AutoDungeonPlay = v == true end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
     dgSec:Dropdown({
         Title = "Dungeon Action",
         Values = { "Skill First", "Attack Only", "Guard Only" },
@@ -9001,6 +9071,7 @@ buildTab("Main", function()
     })
     task.wait(0) -- yield: keep game responsive while UI builds
     dgSec:Toggle({ Title = "Auto Crit", Value = Settings.DungeonAutoCrit, Callback = function(v) Settings.DungeonAutoCrit = v == true end })
+    task.wait(0) -- yield: keep game responsive while UI builds
     dgSec:Toggle({ Title = "Auto Dodge", Value = Settings.DungeonAutoDodge, Callback = function(v) Settings.DungeonAutoDodge = v == true end })
     task.wait(0) -- yield: keep game responsive while UI builds
     dgSec:Dropdown({
@@ -9009,6 +9080,7 @@ buildTab("Main", function()
         Value = Settings.DungeonDraftPick,
         Callback = function(v) Settings.DungeonDraftPick = Pick.list(v, { "Slot 1" })[1] end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
     dgSec:Dropdown({
         Title = "Boon Pick",
         Values = { "Highest Tier", "Slot 1", "Slot 2", "Slot 3", "Random" },
@@ -9017,9 +9089,11 @@ buildTab("Main", function()
     })
     task.wait(0) -- yield: keep game responsive while UI builds
     dgSec:Toggle({ Title = "Auto Chest", Value = Settings.DungeonAutoChest, Callback = function(v) Settings.DungeonAutoChest = v == true end })
+    task.wait(0) -- yield: keep game responsive while UI builds
     dgSec:Button({ Title = "Start Dungeon", Callback = function() task.spawn(Activity.dungeon) end })
     task.wait(0) -- yield: keep game responsive while UI builds
     dgSec:Button({ Title = "Leave Dungeon", Callback = function() task.spawn(Activity.leaveAll) end })
+    task.wait(0) -- yield: keep game responsive while UI builds
 end)
 
 --==============================================--
@@ -9027,7 +9101,6 @@ end)
 --==============================================--
 buildTab("Battle", function()
     local battleSec = Tabs.Battle:Section({ Title = "Battle Controller", Icon = "swords", Opened = true })
-    task.wait(0) -- yield: keep game responsive while UI builds
     Ui.label(battleSec, "battleextra", "Battle Status", "Revive: idle\nTarget: idle\nMode: -")
 
     battleSec:Toggle({
@@ -9036,6 +9109,7 @@ buildTab("Battle", function()
         Value = true,
         Callback = Ui.toggle("AutoBattle"),
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     battleSec:Toggle({
         Title = "Auto Specials",
@@ -9062,6 +9136,7 @@ buildTab("Battle", function()
         Value = Settings.GearPreset,
         Callback = function(v) Settings.GearPreset = Pick.list(v, { "Smart Heals" })[1] end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     gearSec:Dropdown({
         Title = "Cast When",
@@ -9077,6 +9152,7 @@ buildTab("Battle", function()
         Value = Settings.GearSupportRule,
         Callback = function(v) Settings.GearSupportRule = Pick.list(v, { "Hurt Below" })[1] end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     gearSec:Dropdown({
         Title = "Ability Types",
@@ -9093,6 +9169,7 @@ buildTab("Battle", function()
         Value = { Min = 10, Max = 95, Default = Settings.GearHurtBelow },
         Callback = function(v) Settings.GearHurtBelow = math.floor(v) end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     gearSec:Slider({
         Title = "Min Foes",
@@ -9108,6 +9185,7 @@ buildTab("Battle", function()
         Value = { Min = 0, Max = 10, Default = Settings.GearDelay },
         Callback = function(v) Settings.GearDelay = math.floor(v) end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     gearSec:Toggle({
         Title = "Manual Takeover (Hub plays abilities)",
@@ -9132,6 +9210,7 @@ buildTab("Battle", function()
         Value = Settings.ReviveFirst,
         Callback = function(v) Settings.ReviveFirst = Pick.list(v, { "Use Token" })[1] end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     reviveSec:Toggle({
         Title = "Use Tokens",
@@ -9145,6 +9224,7 @@ buildTab("Battle", function()
         Value = Settings.ReviveTryAgain,
         Callback = function(v) Settings.ReviveTryAgain = v == true end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     reviveSec:Dropdown({
         Title = "When No Tokens Left",
@@ -9161,6 +9241,7 @@ buildTab("Battle", function()
         Multi = true,
         Callback = function(v) Settings.ReviveModes = Pick.list(v, Settings.ReviveModes) end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     reviveSec:Slider({
         Title = "Keep Revive Tokens",
@@ -9176,8 +9257,10 @@ buildTab("Battle", function()
         Value = { Min = 0, Max = 30, Default = Settings.ReviveDelay },
         Callback = function(v) Settings.ReviveDelay = math.floor(v) end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     reviveSec:Divider()
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     reviveSec:Toggle({
         Title = "Auto Target",
@@ -9192,6 +9275,7 @@ buildTab("Battle", function()
         Value = Settings.TargetOrder,
         Callback = function(v) Settings.TargetOrder = Pick.list(v, { "Lowest HP" })[1] end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     reviveSec:Dropdown({
         Title = "Boss Priority",
@@ -9207,6 +9291,7 @@ buildTab("Battle", function()
         Value = Settings.TargetFocus,
         Callback = function(v) Settings.TargetFocus = Pick.list(v, { "Switch" })[1] end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     reviveSec:Slider({
         Title = "Target Recheck (s)",
@@ -9233,6 +9318,7 @@ buildTab("Battle", function()
             end
         end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     reviveSec:Button({
         Title = "Spawn Training Dummy",
@@ -9263,6 +9349,7 @@ buildTab("Battle", function()
                 Settings.ModeSpeeds[key] = math.clamp(math.floor(n), 1, 3)
             end,
         })
+    task.wait(0) -- yield: keep game responsive while UI builds
     end
     speedDropdown("Infinite Speed", "Infinite")
     speedDropdown("Story Speed", "Story")
@@ -9271,6 +9358,7 @@ buildTab("Battle", function()
     speedDropdown("Boss Speed", "Boss")
 
     modeSec:Divider()
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     modeSec:Toggle({
         Title = "Return To Infinite",
@@ -9287,6 +9375,7 @@ buildTab("Battle", function()
         Multi = true,
         Callback = function(v) Settings.ReturnFrom = Pick.list(v, Settings.ReturnFrom) end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     modeSec:Slider({
         Title = "Return Delay (s)",
@@ -9304,6 +9393,7 @@ buildTab("Battle", function()
         Multi = true,
         Callback = function(v) Settings.ClosePopups = Pick.list(v, Settings.ClosePopups) end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     modeSec:Toggle({
         Title = "Auto Close Popups",
@@ -9336,6 +9426,7 @@ buildTab("Character", function()
         Multi = true,
         Callback = function(v) Settings.TeamSorts = Pick.list(v, { "Best (All)" }) end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     teamSec:Dropdown({
         Title = "Team Elements Filter",
@@ -9353,6 +9444,7 @@ buildTab("Character", function()
         Value = { Min = 0, Max = 10, Default = Settings.TeamMinStars or 0 },
         Callback = function(v) Settings.TeamMinStars = math.floor(v) end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     teamSec:Dropdown({
         Title = "Team Mix",
@@ -9368,6 +9460,7 @@ buildTab("Character", function()
         Value = Settings.TeamPotential,
         Callback = function(v) Settings.TeamPotential = v == true end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     teamSec:Toggle({
         Title = "Potential Uses Best Loadout",
@@ -9385,14 +9478,15 @@ buildTab("Character", function()
             end)
         end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     local scrollSec = Tabs.Character:Section({ Title = "Level Up / Scrolls Controller", Icon = "book-up", Opened = false })
-    task.wait(0) -- yield: keep game responsive while UI builds
     scrollSec:Toggle({
         Title = "Auto Use Scrolls",
         Value = false,
         Callback = Ui.toggle("AutoScrolls"),
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
     scrollSec:Toggle({
         Title = "Scroll Team Only",
         Desc = "Only use scrolls on current team members.",
@@ -9424,6 +9518,7 @@ buildTab("Character", function()
             Settings.ScrollHeroes = ids
         end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     scrollSec:Button({
         Title = "Use Scrolls Now",
@@ -9435,20 +9530,22 @@ buildTab("Character", function()
     evolveSec:Toggle({ Title = "Auto Merge Dupes", Value = false, Callback = Ui.toggle("AutoDupes") })
     task.wait(0) -- yield: keep game responsive while UI builds
     evolveSec:Toggle({ Title = "Auto Evolve", Value = false, Callback = Ui.toggle("AutoEvolve") })
+    task.wait(0) -- yield: keep game responsive while UI builds
     evolveSec:Button({ Title = "Merge Dupes Now", Callback = function() task.spawn(Units.mergeDupes) end })
     task.wait(0) -- yield: keep game responsive while UI builds
     evolveSec:Button({ Title = "Evolve All Now", Callback = function() task.spawn(Units.evolveAll) end })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     local awakenSec = Tabs.Character:Section({ Title = "Awakening Controller", Icon = "sun", Opened = false })
-    task.wait(0) -- yield: keep game responsive while UI builds
     Ui.label(awakenSec, "growth_awaken", "Awakening: idle")
     awakenSec:Toggle({ Title = "Auto Awakening (feature)", Desc = "Runs awakening logic via Growth system (if enabled in feature set).", Value = false, Callback = Ui.toggle("AutoAwaken") })
+    task.wait(0) -- yield: keep game responsive while UI builds
     awakenSec:Toggle({ Title = "Feed Scrolls During Awaken", Value = Settings.AwakenFeed, Callback = function(v) Settings.AwakenFeed = v == true end })
     task.wait(0) -- yield: keep game responsive while UI builds
     awakenSec:Toggle({ Title = "Craft Medals During Awaken", Value = Settings.AwakenMedals, Callback = function(v) Settings.AwakenMedals = v == true end })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     local gradeSec = Tabs.Character:Section({ Title = "Grade Up Controller", Icon = "arrow-up-circle", Opened = false })
-    task.wait(0) -- yield: keep game responsive while UI builds
     Ui.label(gradeSec, "growth_grade", "Grade Up: idle")
     gradeSec:Dropdown({
         Title = "Grade Scope",
@@ -9456,14 +9553,16 @@ buildTab("Character", function()
         Value = Settings.GradeScope,
         Callback = function(v) Settings.GradeScope = Pick.list(v, { "All Owned" })[1] end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
     gradeSec:Toggle({ Title = "Auto Grade Up", Value = false, Callback = Ui.toggle("AutoGrade") })
     task.wait(0) -- yield: keep game responsive while UI builds
     gradeSec:Button({ Title = "Grade Up Now", Callback = function() task.spawn(Growth.grade) end })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     local skillSec = Tabs.Character:Section({ Title = "Skill Tree Controller", Icon = "git-branch", Opened = false })
-    task.wait(0) -- yield: keep game responsive while UI builds
     Ui.label(skillSec, "growth_skills", "Skills: idle")
     skillSec:Toggle({ Title = "Auto Skill Points", Value = false, Callback = Ui.toggle("AutoSkillPoints") })
+    task.wait(0) -- yield: keep game responsive while UI builds
     skillSec:Dropdown({
         Title = "Skill Path",
         Values = { "Path 1", "Path 2", "Path 3", "Balanced" },
@@ -9472,11 +9571,12 @@ buildTab("Character", function()
     })
     task.wait(0) -- yield: keep game responsive while UI builds
     skillSec:Button({ Title = "Apply Skill Points Now", Callback = function() task.spawn(Growth.skills) end })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     local bondSec = Tabs.Character:Section({ Title = "Bond Controller", Icon = "heart", Opened = false })
-    task.wait(0) -- yield: keep game responsive while UI builds
     Ui.label(bondSec, "growth_bond", "Bond: idle")
     bondSec:Toggle({ Title = "Auto Bond", Value = false, Callback = Ui.toggle("AutoBond") })
+    task.wait(0) -- yield: keep game responsive while UI builds
     bondSec:Dropdown({
         Title = "Bond Priority",
         Values = { "Highest Level First", "Lowest Level First" },
@@ -9485,11 +9585,12 @@ buildTab("Character", function()
     })
     task.wait(0) -- yield: keep game responsive while UI builds
     bondSec:Button({ Title = "Bond Now", Callback = function() task.spawn(function() Growth.bond(true) end) end })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     local crestSec = Tabs.Character:Section({ Title = "Crest Controller", Icon = "badge", Opened = false })
-    task.wait(0) -- yield: keep game responsive while UI builds
     Ui.label(crestSec, "growth_crest", "Crests: idle")
     crestSec:Toggle({ Title = "Auto Crests", Value = false, Callback = Ui.toggle("AutoCrests") })
+    task.wait(0) -- yield: keep game responsive while UI builds
     crestSec:Dropdown({
         Title = "Crest Target Rarity",
         Values = { "Common", "Uncommon", "Rare", "Epic", "Legendary", "Mythic" },
@@ -9502,6 +9603,7 @@ buildTab("Character", function()
     })
     task.wait(0) -- yield: keep game responsive while UI builds
     crestSec:Toggle({ Title = "Team Only (Crests)", Value = Settings.CrestTeamOnly, Callback = function(v) Settings.CrestTeamOnly = v == true end })
+    task.wait(0) -- yield: keep game responsive while UI builds
     crestSec:Slider({
         Title = "Keep Crest Tokens",
         Step = 1,
@@ -9515,6 +9617,7 @@ buildTab("Character", function()
         Value = { Min = 1, Max = 500, Default = Settings.CrestRollsPerStep or 120 },
         Callback = function(v) Settings.CrestRollsPerStep = math.floor(v) end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
     crestSec:Slider({
         Title = "Roll Delay (s)",
         Step = 0.05,
@@ -9541,6 +9644,7 @@ buildTab("Character", function()
                 Settings.ModeTeamSlots[group] = Pick.list(v, { "Keep" })[1]
             end,
         })
+    task.wait(0) -- yield: keep game responsive while UI builds
     end
 end)
 
@@ -9557,10 +9661,10 @@ end
 --==============================================--
 buildTab("Gear", function()
     local gearSec = Tabs.Gear:Section({ Title = "Gear Equip & Upgrade", Icon = "shield", Opened = true })
-    task.wait(0) -- yield: keep game responsive while UI builds
     Ui.label(gearSec, "extra", "Gear & Pets: idle")
 
     gearSec:Toggle({ Title = "Auto Equip Best Gear", Value = false, Callback = Ui.toggle("AutoEquipGear") })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     gearSec:Dropdown({
         Title = "Gear Focus",
@@ -9571,6 +9675,7 @@ buildTab("Gear", function()
     task.wait(0) -- yield: keep game responsive while UI builds
 
     gearSec:Toggle({ Title = "Gear By Role", Desc = "Assign gear based on unit role.", Value = Settings.GearByRole, Callback = function(v) Settings.GearByRole = v == true end })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     gearSec:Toggle({ Title = "Auto Upgrade Gear", Value = false, Callback = Ui.toggle("AutoUpgradeGear") })
     task.wait(0) -- yield: keep game responsive while UI builds
@@ -9581,6 +9686,7 @@ buildTab("Gear", function()
         Value = Settings.UpgradeScope,
         Callback = function(v) Settings.UpgradeScope = Pick.list(v, { "Team Equipped" })[1] end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     gearSec:Dropdown({
         Title = "Upgrade Order",
@@ -9596,6 +9702,7 @@ buildTab("Gear", function()
         Value = { Min = 1, Max = 20, Default = Settings.UpgradeGearMaxLevel or 10 },
         Callback = function(v) Settings.UpgradeGearMaxLevel = math.floor(v) end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     gearSec:Slider({
         Title = "Keep Gems (Upgrade Reserve)",
@@ -9611,6 +9718,7 @@ buildTab("Gear", function()
         Value = { Min = 1, Max = 10, Default = Settings.UpgradePerCycle or 4 },
         Callback = function(v) Settings.UpgradePerCycle = math.floor(v) end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     gearSec:Dropdown({
         Title = "Upgrade Rarities",
@@ -9622,6 +9730,7 @@ buildTab("Gear", function()
     task.wait(0) -- yield: keep game responsive while UI builds
 
     gearSec:Button({ Title = "Equip Best Gear Now", Callback = function() task.spawn(Extra.equipBestGear) end })
+    task.wait(0) -- yield: keep game responsive while UI builds
     gearSec:Button({ Title = "Upgrade Gear Now", Callback = function() task.spawn(Extra.upgradeGear) end })
     task.wait(0) -- yield: keep game responsive while UI builds
 
@@ -9635,6 +9744,7 @@ buildTab("Gear", function()
         Multi = true,
         Callback = function(v) Settings.SalvageRarities = Pick.set(v, Pick.gearRarities) end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
     salvageSec:Slider({
         Title = "Keep Copies",
         Step = 1,
@@ -9643,10 +9753,11 @@ buildTab("Gear", function()
     })
     task.wait(0) -- yield: keep game responsive while UI builds
     salvageSec:Button({ Title = "Salvage Now", Callback = function() task.spawn(Extra.salvageGear) end })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     local craftSec = Tabs.Gear:Section({ Title = "Gear Craft", Icon = "hammer", Opened = false })
-    task.wait(0) -- yield: keep game responsive while UI builds
     craftSec:Toggle({ Title = "Auto Craft Gear", Value = false, Callback = Ui.toggle("AutoCraftGear") })
+    task.wait(0) -- yield: keep game responsive while UI builds
     craftSec:Dropdown({
         Title = "Craft Rarities",
         Values = { "Common", "Uncommon", "Rare", "Epic", "Legendary", "Mythic", "Secret" },
@@ -9661,6 +9772,7 @@ buildTab("Gear", function()
         Value = { Min = 0, Max = 500000, Default = Settings.CraftKeepFrags or 0 },
         Callback = function(v) Settings.CraftKeepFrags = math.floor(v) end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
     craftSec:Button({ Title = "Craft Now", Callback = function() task.spawn(Extra.craftGear) end })
     task.wait(0) -- yield: keep game responsive while UI builds
 
@@ -9674,6 +9786,7 @@ buildTab("Gear", function()
         Value = Settings.LimitScope,
         Callback = function(v) Settings.LimitScope = Pick.list(v, { "Team Equipped" })[1] end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
     limitSec:Button({ Title = "Limit Break Now", Callback = function() task.spawn(Growth.limitBreak) end })
     task.wait(0) -- yield: keep game responsive while UI builds
 
@@ -9687,6 +9800,7 @@ buildTab("Gear", function()
         Value = Settings.ReforgeTier or "A",
         Callback = function(v) Settings.ReforgeTier = Pick.list(v, { "A" })[1] end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
     reforgeSec:Button({ Title = "Reforge Now", Callback = function() task.spawn(Growth.reforge) end })
     task.wait(0) -- yield: keep game responsive while UI builds
 
@@ -9701,6 +9815,7 @@ buildTab("Gear", function()
         Multi = true,
         Callback = function(v) Settings.DropRarities = Pick.set(v, Pick.gearRarities) end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
     dropSec:Dropdown({
         Title = "Keep Tiers",
         Values = { "S", "A", "B", "C", "D" },
@@ -9710,6 +9825,7 @@ buildTab("Gear", function()
     })
     task.wait(0) -- yield: keep game responsive while UI builds
     dropSec:Button({ Title = "Sell Drops Now", Callback = function() task.spawn(function() Growth.dropSell(true) end) end })
+    task.wait(0) -- yield: keep game responsive while UI builds
 end)
 
 --==============================================================--
@@ -9717,10 +9833,10 @@ end)
 --==============================================================--
 buildTab("Gacha", function()
     local summonSec = Tabs.Gacha:Section({ Title = "Summon Controller", Icon = "ticket", Opened = true })
-    task.wait(0) -- yield: keep game responsive while UI builds
     Ui.label(summonSec, "summon", "Summon: idle")
 
     summonSec:Toggle({ Title = "Auto Summon", Value = false, Callback = Ui.toggle("AutoSummon") })
+    task.wait(0) -- yield: keep game responsive while UI builds
     summonSec:Toggle({ Title = "Auto Free Summon", Value = true, Callback = Ui.toggle("FreeSummon") })
     task.wait(0) -- yield: keep game responsive while UI builds
     summonSec:Toggle({
@@ -9728,6 +9844,7 @@ buildTab("Gacha", function()
         Value = true,
         Callback = function(on) Net.option("skipSummon", on == true) end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     summonSec:Dropdown({
         Title = "Banners",
@@ -9745,6 +9862,7 @@ buildTab("Gacha", function()
         Multi = true,
         Callback = function(v) Settings.SummonCounts = Pick.numbers(v, nil, { 10 }) end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     summonSec:Dropdown({
         Title = "Summon Tiers",
@@ -9761,6 +9879,7 @@ buildTab("Gacha", function()
         Value = { Min = 0.5, Max = 30, Default = Settings.SummonDelay or 2.5 },
         Callback = function(v) Settings.SummonDelay = tonumber(v) or 2.5 end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     summonSec:Slider({
         Title = "Keep Gems (Summon Reserve)",
@@ -9776,6 +9895,7 @@ buildTab("Gacha", function()
     petSec:Toggle({ Title = "Auto Hatch Eggs", Value = false, Callback = Ui.toggle("AutoHatchEggs") })
     task.wait(0) -- yield: keep game responsive while UI builds
     petSec:Toggle({ Title = "Include Beast Eggs", Value = Settings.IncludeBeastEggs, Callback = function(v) Settings.IncludeBeastEggs = v == true end })
+    task.wait(0) -- yield: keep game responsive while UI builds
     petSec:Slider({
         Title = "Egg Batch",
         Step = 1,
@@ -9784,8 +9904,10 @@ buildTab("Gacha", function()
     })
     task.wait(0) -- yield: keep game responsive while UI builds
     petSec:Button({ Title = "Hatch Eggs Now", Callback = function() task.spawn(Extra.hatchEggs) end })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     petSec:Divider()
+    task.wait(0) -- yield: keep game responsive while UI builds
     petSec:Toggle({ Title = "Auto Equip Best Pet", Value = false, Callback = Ui.toggle("AutoBestPet") })
     task.wait(0) -- yield: keep game responsive while UI builds
     petSec:Dropdown({
@@ -9795,6 +9917,7 @@ buildTab("Gacha", function()
         Multi = true,
         Callback = function(v) Settings.PetSorts = Pick.list(v, { "Best (All)" }) end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
     petSec:Button({
         Title = "Equip Best Pet Now",
         Callback = function()
@@ -9807,7 +9930,9 @@ buildTab("Gacha", function()
     task.wait(0) -- yield: keep game responsive while UI builds
 
     petSec:Divider()
+    task.wait(0) -- yield: keep game responsive while UI builds
     petSec:Toggle({ Title = "Auto Sell Weak Pets", Value = false, Callback = Ui.toggle("AutoSellPets") })
+    task.wait(0) -- yield: keep game responsive while UI builds
     petSec:Dropdown({
         Title = "Sell Pet Rarities",
         Values = { "Rare", "Epic", "Legendary", "Mythic", "Secret" },
@@ -9833,6 +9958,7 @@ buildTab("Gacha", function()
         Multi = true,
         Callback = function(v) Settings.FuseRarities = Pick.set(v, Pick.petRarities) end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
     petMgmtSec:Toggle({ Title = "Keep Shiny Pets", Value = Settings.FuseKeepShiny, Callback = function(v) Settings.FuseKeepShiny = v == true end })
     task.wait(0) -- yield: keep game responsive while UI builds
     petMgmtSec:Slider({
@@ -9841,6 +9967,7 @@ buildTab("Gacha", function()
         Value = { Min = 1, Max = 5, Default = Settings.FuseStarGoal or 5 },
         Callback = function(v) Settings.FuseStarGoal = math.floor(v) end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     petMgmtSec:Toggle({ Title = "Auto Shiny Pets", Value = false, Callback = Ui.toggle("AutoShinyPets") })
     task.wait(0) -- yield: keep game responsive while UI builds
@@ -9851,6 +9978,7 @@ buildTab("Gacha", function()
         Multi = true,
         Callback = function(v) Settings.ShinyRarities = Pick.set(v, Pick.petRarities) end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     petMgmtSec:Toggle({
         Title = "Auto Sell Extra Pets",
@@ -9860,8 +9988,10 @@ buildTab("Gacha", function()
     })
     task.wait(0) -- yield: keep game responsive while UI builds
     petMgmtSec:Button({ Title = "Sell Extra Pets Now", Callback = function() task.spawn(PetExtra.sellExtras) end })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     petMgmtSec:Divider()
+    task.wait(0) -- yield: keep game responsive while UI builds
     petMgmtSec:Toggle({ Title = "Auto Capsule", Desc = "Opens pet capsules with capsule tokens.", Value = false, Callback = Ui.toggle("AutoCapsule") })
     task.wait(0) -- yield: keep game responsive while UI builds
     petMgmtSec:Dropdown({
@@ -9872,6 +10002,7 @@ buildTab("Gacha", function()
         SearchBarEnabled = true,
         Callback = function(v) Settings.Capsules = Pick.list(v) end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
     petMgmtSec:Dropdown({
         Title = "Pull Size",
         Values = { "Ten", "One" },
@@ -9885,15 +10016,16 @@ buildTab("Gacha", function()
         Value = { Min = 0, Max = 10000, Default = Settings.CapsuleReserve or 0 },
         Callback = function(v) Settings.CapsuleReserve = math.floor(v) end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     local mythicSec = Tabs.Gacha:Section({ Title = "Mythic Craft Controller", Icon = "gem", Opened = false })
-    task.wait(0) -- yield: keep game responsive while UI builds
     mythicSec:Toggle({
         Title = "Auto Mythic Craft",
         Desc = "Spends mythic tokens on picked mythics (empty = any). Maxed mythics are skipped.",
         Value = false,
         Callback = Ui.toggle("AutoMythicCraft"),
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
     mythicSec:Dropdown({
         Title = "Craft Priority",
         Values = { "New", "Owned" },
@@ -9914,6 +10046,7 @@ buildTab("Gacha", function()
         SearchBarEnabled = true,
         Callback = function(v) Settings.MythicPicks = Pick.list(v) end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
     mythicSec:Slider({
         Title = "Keep Mythic Tokens",
         Step = 1,
@@ -9967,10 +10100,12 @@ buildTab("PvP", function()
     task.wait(0) -- yield: keep game responsive while UI builds
 
     duelSec:Button({ Title = "Refresh Players", Callback = function() refreshDuelPlayers() Ui.notify("Duel", "Player list refreshed.") end })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     duelSec:Toggle({ Title = "Auto Duel (Challenge Targets)", Value = false, Callback = Ui.toggle("AutoDuel") })
     task.wait(0) -- yield: keep game responsive while UI builds
     duelSec:Toggle({ Title = "Auto Accept Duel Requests", Value = Settings.DuelAccept, Callback = function(v) Settings.DuelAccept = v == true end })
+    task.wait(0) -- yield: keep game responsive while UI builds
     duelSec:Toggle({ Title = "Auto Return After Duel", Value = Settings.DuelBack, Callback = function(v) Settings.DuelBack = v == true end })
     task.wait(0) -- yield: keep game responsive while UI builds
 
@@ -9980,6 +10115,7 @@ buildTab("PvP", function()
         Value = { Min = 10, Max = 3600, Default = Settings.DuelCooldown or 300 },
         Callback = function(v) Settings.DuelCooldown = math.floor(v) end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     duelSec:Dropdown({
         Title = "Duel Team Mode",
@@ -10007,6 +10143,7 @@ buildTab("PvP", function()
                 Settings.DuelHeroes[slot] = id
             end,
         })
+    task.wait(0) -- yield: keep game responsive while UI builds
     end
 
     duelSec:Button({
@@ -10037,6 +10174,7 @@ buildTab("PvP", function()
         Value = Settings.ArenaTarget,
         Callback = function(v) Settings.ArenaTarget = Pick.list(v, { "Lowest Power" })[1] end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     arenaSec:Slider({
         Title = "Max Opponent Power (%)",
@@ -10047,6 +10185,7 @@ buildTab("PvP", function()
     task.wait(0) -- yield: keep game responsive while UI builds
 
     arenaSec:Toggle({ Title = "Skip Beaten Opponents", Value = Settings.ArenaSkipBeaten, Callback = function(v) Settings.ArenaSkipBeaten = v == true end })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     arenaSec:Slider({
         Title = "Refresh Tries",
@@ -10062,6 +10201,7 @@ buildTab("PvP", function()
         Value = { Min = 0, Max = 100, Default = Settings.ArenaKeepFights or 0 },
         Callback = function(v) Settings.ArenaKeepFights = math.floor(v) end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     arenaSec:Dropdown({
         Title = "Stop At Rank",
@@ -10077,10 +10217,12 @@ buildTab("PvP", function()
         Value = { Min = 1, Max = 60, Default = Settings.ArenaDelay or 5 },
         Callback = function(v) Settings.ArenaDelay = math.floor(v) end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     arenaSec:Toggle({ Title = "Auto Leave Arena", Value = Settings.ArenaAutoLeave, Callback = function(v) Settings.ArenaAutoLeave = v == true end })
     task.wait(0) -- yield: keep game responsive while UI builds
     arenaSec:Toggle({ Title = "Use Duel Team For Arena", Value = Settings.ArenaUseDuelTeam, Callback = function(v) Settings.ArenaUseDuelTeam = v == true end })
+    task.wait(0) -- yield: keep game responsive while UI builds
 end)
 if not Hub.Features.AutoDuel then
     addFeature("AutoDuel", { Interval = 5, Step = Duel.challengeAll })
@@ -10091,9 +10233,9 @@ end
 --====================================--
 buildTab("Trade", function()
     local tradeSec = Tabs.Trade:Section({ Title = "Trade Controller", Icon = "arrow-left-right", Opened = true })
-    task.wait(0) -- yield: keep game responsive while UI builds
     Ui.label(tradeSec, "tradehistory", "Trade History", "No trades yet")
     local tradePanel = tradeSec:Paragraph({ Title = "Trade Status", Desc = "Idle" })
+    task.wait(0) -- yield: keep game responsive while UI builds
     Ui.tradePanel = tradePanel
     function Ui.tradePanel:Set(key, value)
         Ui._tradePanelData = Ui._tradePanelData or {}
@@ -10130,6 +10272,7 @@ buildTab("Trade", function()
             Trade.setWhitelist(text)
         end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     tradeSec:Dropdown({
         Title = "Ready Rule",
@@ -10145,6 +10288,7 @@ buildTab("Trade", function()
         Value = { Min = 50, Max = 200, Default = Settings.TradeFairPercent or 100 },
         Callback = function(v) Settings.TradeFairPercent = math.floor(v) end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     tradeSec:Slider({
         Title = "Stall Seconds",
@@ -10166,6 +10310,7 @@ buildTab("Trade", function()
             Trade.selectedPlayer = Trade.playerByName(name)
         end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     tradeSec:Button({
         Title = "Refresh Players",
@@ -10188,6 +10333,7 @@ buildTab("Trade", function()
             end)
         end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     tradeSec:Toggle({
         Title = "Auto Trade (Handler/Automation)",
@@ -10213,6 +10359,7 @@ buildTab("Trade", function()
         Value = Settings.TradePetMinRarity or "Legendary",
         Callback = function(v) Settings.TradePetMinRarity = Pick.list(v, { "Legendary" })[1] end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     offerSec:Slider({
         Title = "Char Min Rarity (numeric)",
@@ -10228,6 +10375,7 @@ buildTab("Trade", function()
         Value = { Min = 1, Max = 50, Default = Settings.TradeMaxPerKind or 10 },
         Callback = function(v) Settings.TradeMaxPerKind = math.floor(v) end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     offerSec:Dropdown({
         Title = "Offer Order",
@@ -10243,6 +10391,7 @@ buildTab("Trade", function()
         Value = { Min = 0, Max = 100, Default = Settings.TradeEggAmount or 0 },
         Callback = function(v) Settings.TradeEggAmount = math.floor(v) end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     offerSec:Button({
         Title = "Refresh Offer Plan Preview",
@@ -10304,6 +10453,7 @@ buildTab("Auction", function()
         Value = Settings.AuctionCategory or "all",
         Callback = function(v) Settings.AuctionCategory = Pick.list(v, { "all" })[1] end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     browseSec:Dropdown({
         Title = "Sort",
@@ -10318,6 +10468,7 @@ buildTab("Auction", function()
         Value = Settings.AuctionBuyNowOnly,
         Callback = function(v) Settings.AuctionBuyNowOnly = v == true end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     listingDd = browseSec:Dropdown({
         Title = "Listings",
@@ -10332,6 +10483,7 @@ buildTab("Auction", function()
     task.wait(0) -- yield: keep game responsive while UI builds
 
     browseSec:Button({ Title = "Refresh Listings", Callback = function() task.spawn(refreshBrowse) end })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     browseSec:Slider({
         Title = "Max Bid Price",
@@ -10347,6 +10499,7 @@ buildTab("Auction", function()
         Value = tostring(Settings.AuctionRaiseIndex or 1),
         Callback = function(v) Settings.AuctionRaiseIndex = tonumber(Pick.list(v, { "1" })[1]) or 1 end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     browseSec:Button({
         Title = "Place Bid (Selected)",
@@ -10372,13 +10525,15 @@ buildTab("Auction", function()
             end)
         end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     local autoSec = Tabs.Auction:Section({ Title = "Auto Bid / Snipe", Icon = "bot", Opened = false })
-    task.wait(0) -- yield: keep game responsive while UI builds
     autoSec:Toggle({ Title = "Auto Bid", Value = Settings.AuctionAutoBid, Callback = function(v) Settings.AuctionAutoBid = v == true end })
+    task.wait(0) -- yield: keep game responsive while UI builds
     autoSec:Toggle({ Title = "Auto Buy Now", Value = Settings.AuctionAutoBuyNow, Callback = function(v) Settings.AuctionAutoBuyNow = v == true end })
     task.wait(0) -- yield: keep game responsive while UI builds
     autoSec:Toggle({ Title = "Auto Claim Mail", Value = Settings.AuctionAutoClaimMail, Callback = function(v) Settings.AuctionAutoClaimMail = v == true end })
+    task.wait(0) -- yield: keep game responsive while UI builds
     autoSec:Slider({
         Title = "Poll Interval (s)",
         Step = 1,
@@ -10393,6 +10548,7 @@ buildTab("Auction", function()
         Value = Settings.AuctionBidItems or "",
         Callback = function(text) Settings.AuctionBidItems = tostring(text or "") end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
     autoSec:Toggle({ Title = "Enable Auto Auction", Value = false, Callback = Ui.toggle("AutoAuction") })
     task.wait(0) -- yield: keep game responsive while UI builds
 
@@ -10443,6 +10599,7 @@ buildTab("Auction", function()
     })
     task.wait(0) -- yield: keep game responsive while UI builds
     sellSec:Button({ Title = "Refresh Sellables", Callback = function() task.spawn(refreshSellables) end })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     sellSec:Input({
         Title = "Quantity (Stack Items)",
@@ -10463,6 +10620,7 @@ buildTab("Auction", function()
             if n and n >= 1 then AuctionHouse.sellPrice = math.floor(n) end
         end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
     sellSec:Input({
         Title = "Buy Now Price (0 = Off)",
         Placeholder = "0",
@@ -10482,6 +10640,7 @@ buildTab("Auction", function()
             AuctionHouse.sellHours = (v == "15M" and 0.25) or (v == "30M" and 0.5) or (v == "2H" and 2) or 1
         end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     sellSec:Button({
         Title = "List Selected (Auto Price)",
@@ -10562,8 +10721,10 @@ buildTab("Auction", function()
             end)
         end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     sellSec:Divider()
+    task.wait(0) -- yield: keep game responsive while UI builds
     myListDd = sellSec:Dropdown({
         Title = "My Listings",
         Values = {},
@@ -10573,6 +10734,7 @@ buildTab("Auction", function()
     })
     task.wait(0) -- yield: keep game responsive while UI builds
     sellSec:Button({ Title = "Refresh My Listings", Callback = function() task.spawn(refreshMine) end })
+    task.wait(0) -- yield: keep game responsive while UI builds
     sellSec:Button({
         Title = "Cancel Selected Listing",
         Callback = function()
@@ -10595,6 +10757,7 @@ buildTab("Auction", function()
             end)
         end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 end)
 
 --========================================================--
@@ -10602,13 +10765,14 @@ end)
 --========================================================--
 buildTab("World", function()
     local guildSec = Tabs.World:Section({ Title = "Guild & Tavern Controller", Icon = "castle", Opened = true })
-    task.wait(0) -- yield: keep game responsive while UI builds
     Ui.label(guildSec, "guild", "Guild: idle")
 
     guildSec:Toggle({ Title = "Auto Guild (Check-in/Donate/Quests)", Value = false, Callback = Ui.toggle("AutoGuild") })
+    task.wait(0) -- yield: keep game responsive while UI builds
     guildSec:Toggle({ Title = "Auto Guild Boss", Value = false, Callback = Ui.toggle("AutoGuildBoss") })
     task.wait(0) -- yield: keep game responsive while UI builds
     guildSec:Toggle({ Title = "Auto Tavern Collect/Manage", Value = false, Callback = Ui.toggle("AutoTavern") })
+    task.wait(0) -- yield: keep game responsive while UI builds
     guildSec:Toggle({ Title = "Auto Tavern Send", Value = false, Callback = Ui.toggle("AutoTavernSend") })
     task.wait(0) -- yield: keep game responsive while UI builds
 
@@ -10618,6 +10782,7 @@ buildTab("World", function()
         Value = { Min = 0, Max = 5000000, Default = Settings.GuildKeepGems or 5000 },
         Callback = function(v) Settings.GuildKeepGems = math.floor(v) end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     guildSec:Dropdown({
         Title = "Tavern Preference",
@@ -10631,6 +10796,7 @@ buildTab("World", function()
     campSec:Toggle({ Title = "Auto Cook", Value = false, Callback = Ui.toggle("AutoCook") })
     task.wait(0) -- yield: keep game responsive while UI builds
     campSec:Toggle({ Title = "Auto Eat", Value = false, Callback = Ui.toggle("AutoEat") })
+    task.wait(0) -- yield: keep game responsive while UI builds
     campSec:Toggle({ Title = "Eat Replace (replace active buff)", Value = Settings.EatReplace, Callback = function(v) Settings.EatReplace = v == true end })
     task.wait(0) -- yield: keep game responsive while UI builds
     campSec:Slider({
@@ -10639,6 +10805,7 @@ buildTab("World", function()
         Value = { Min = 1, Max = 100, Default = Settings.MealCount or 1 },
         Callback = function(v) Settings.MealCount = math.floor(v) end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     local mealNames = {}
     for _, meal in ipairs(Game.Ramen and Game.Ramen.Meals or {}) do
@@ -10664,6 +10831,7 @@ buildTab("World", function()
         Value = Settings.TokenShopScope or "Guild & Arena",
         Callback = function(v) Settings.TokenShopScope = Pick.list(v, { "Guild & Arena" })[1] end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
     tokenSec:Dropdown({
         Title = "Token Shop Items",
         Desc = "Item keys to buy (as supported by script).",
@@ -10679,6 +10847,7 @@ buildTab("World", function()
     rewardSec:Toggle({ Title = "Auto Claim Rewards", Value = true, Callback = Ui.toggle("AutoClaim") })
     task.wait(0) -- yield: keep game responsive while UI builds
     rewardSec:Toggle({ Title = "Auto Open Bags", Value = false, Callback = Ui.toggle("AutoOpenBags") })
+    task.wait(0) -- yield: keep game responsive while UI builds
     rewardSec:Button({
         Title = "Claim All Rewards Now",
         Callback = function()
@@ -10690,9 +10859,9 @@ buildTab("World", function()
     })
     task.wait(0) -- yield: keep game responsive while UI builds
     rewardSec:Button({ Title = "Open Bags Now", Callback = function() task.spawn(function() Net.call("Bag", "openAll") end) end })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     local codeSec = Tabs.World:Section({ Title = "Code Controller", Icon = "ticket-percent", Opened = false })
-    task.wait(0) -- yield: keep game responsive while UI builds
     local codeInput = ""
     codeSec:Input({
         Title = "Code",
@@ -10700,6 +10869,7 @@ buildTab("World", function()
         Value = "",
         Callback = function(text) codeInput = tostring(text or "") end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
     codeSec:Button({
         Title = "Redeem Code",
         Callback = function()
@@ -10715,6 +10885,7 @@ buildTab("World", function()
     worldSec:Toggle({ Title = "Auto World Boss", Value = false, Callback = Ui.toggle("AutoWorldBoss") })
     task.wait(0) -- yield: keep game responsive while UI builds
     worldSec:Toggle({ Title = "Auto Secret Boss", Value = false, Callback = Ui.toggle("AutoSecret") })
+    task.wait(0) -- yield: keep game responsive while UI builds
     worldSec:Toggle({
         Title = "Low Effects",
         Desc = "Reduces in-game visual effects while farming.",
@@ -10723,6 +10894,7 @@ buildTab("World", function()
     })
     task.wait(0) -- yield: keep game responsive while UI builds
     worldSec:Toggle({ Title = "Auto Finish Tutorial", Value = false, Callback = Ui.toggle("AutoFinishTutorial") })
+    task.wait(0) -- yield: keep game responsive while UI builds
     worldSec:Button({
         Title = "Finish Tutorial Now",
         Callback = function()
@@ -10774,6 +10946,7 @@ buildTab("Visuals", function()
             Settings.PetSkinKey = petKeys[name] or ""
         end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     petSkinSec:Slider({
         Title = "Pet Form",
@@ -10789,9 +10962,9 @@ buildTab("Visuals", function()
         Value = { Min = 25, Max = 300, Default = Settings.PetSkinScale or 100 },
         Callback = function(v) Settings.PetSkinScale = math.floor(v) end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     local heroSkinSec = Tabs.Visuals:Section({ Title = "Hero Skin Controller (Visual)", Icon = "user", Opened = false })
-    task.wait(0) -- yield: keep game responsive while UI builds
     Ui.label(heroSkinSec, "heroskin", "Hero Skin: idle")
 
     heroSkinSec:Toggle({
@@ -10804,6 +10977,7 @@ buildTab("Visuals", function()
             if f then if v then f.Enable() else f.Disable() end end
         end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     local heroLookNames, heroLookIds = {}, {}
     local okHS, hsList = pcall(HeroSkin.entries)
@@ -10835,6 +11009,7 @@ buildTab("Visuals", function()
         Value = { Min = 50, Max = 200, Default = Settings.HeroSkinScale or 100 },
         Callback = function(v) Settings.HeroSkinScale = math.floor(v) end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 end)
 
 --==============================================--
@@ -10842,7 +11017,6 @@ end)
 --==============================================--
 buildTab("Misc", function()
     local utilSec = Tabs.Misc:Section({ Title = "Utility Controller", Icon = "wrench", Opened = true })
-    task.wait(0) -- yield: keep game responsive while UI builds
 
     utilSec:Toggle({
         Title = "Anti AFK",
@@ -10850,6 +11024,7 @@ buildTab("Misc", function()
         Value = Settings.AntiAfk,
         Callback = Ui.toggle("AntiAfk"),
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     utilSec:Toggle({
         Title = "Unlock Gamepasses",
@@ -10868,6 +11043,7 @@ buildTab("Misc", function()
             Ui.notify("Noxar", "Resync requested.")
         end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     utilSec:Button({
         Title = "Unload Noxar",
@@ -10898,6 +11074,7 @@ buildTab("Misc", function()
             if not ok then Ui.notify("FPS Cap", "Your executor has no setfpscap") end
         end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     perfSec:Dropdown({
         Title = "Game Settings (Turn Off)",
@@ -10921,6 +11098,7 @@ buildTab("Misc", function()
             end)
         end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     perfSec:Button({
         Title = "Rejoin",
@@ -10939,6 +11117,7 @@ buildTab("Misc", function()
             end
         end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     local joinJobId = ""
     perfSec:Input({
@@ -10956,13 +11135,14 @@ buildTab("Misc", function()
             Screen.rejoin(joinJobId)
         end,
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
 
     local statsSec = Tabs.Misc:Section({ Title = "Session & Account", Icon = "chart-column", Opened = true })
-    task.wait(0) -- yield: keep game responsive while UI builds
     local statsPara = statsSec:Paragraph({
         Title = "Session Stats",
         Desc = "Waiting for player data...",
     })
+    task.wait(0) -- yield: keep game responsive while UI builds
     Ui.labels.stats = statsPara
 
     -- Also expose as a simple panel-like object for Ui.update compatibility
