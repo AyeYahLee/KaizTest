@@ -85,6 +85,69 @@ do
         src = src:sub(1, hitUpd - 1) .. newUpd .. src:sub(hitUpd + #oldUpd)
     end
 
+    -- Patch WindUI Section sizing: Open() used Content.AbsoluteSize while the
+    -- resize signal fires on UIListLayout.AbsoluteContentSize. Those can disagree
+    -- (Content.AbsoluteSize stays 0 while hidden / mid-layout), so a section
+    -- opened during construction locked at a partial height and clipped later
+    -- controls (e.g. Auto Activity) until the arrow was clicked.
+    -- 1) Keep Section Content visible so layout AbsoluteSize is always real.
+    local oldVis = 'AutomaticSize="Y",\nName="Content",\nVisible=false,'
+    local newVis = 'AutomaticSize="Y",\nName="Content",\nVisible=true,'
+    local hitVis = src:find(oldVis, 1, true)
+    if hitVis then
+        src = src:sub(1, hitVis - 1) .. newVis .. src:sub(hitVis + #oldVis)
+    else
+        warn("[Noxar] WindUI Section Content.Visible patch target not found")
+    end
+
+    -- Creation defer only revealed Content when Expandable was already true.
+    -- A yield can run that defer first, leaving Content hidden (empty section
+    -- until the arrow is clicked). Always reveal Content before Open/Close.
+    local oldDeferVis = "at.Outline.Content.Visible=true\nend\nif an.Opened then"
+    local newDeferVis = "end\nat.Outline.Content.Visible=true\nif an.Opened then"
+    if src:find(oldDeferVis, 1, true) then
+        local parts, rest = {}, src
+        while true do
+            local p = rest:find(oldDeferVis, 1, true)
+            if not p then
+                parts[#parts + 1] = rest
+                break
+            end
+            parts[#parts + 1] = rest:sub(1, p - 1)
+            parts[#parts + 1] = newDeferVis
+            rest = rest:sub(p + #oldDeferVis)
+        end
+        src = table.concat(parts)
+        print("[Noxar] WindUI Content.Visible defer patch OK")
+    else
+        warn("[Noxar] WindUI Content.Visible defer patch target not found")
+    end
+
+    -- 2) Size from UIListLayout.AbsoluteContentSize (same value the resize
+    --    signal uses), with Content.AbsoluteSize as a floor fallback.
+    local oldSz = "at.Outline.Content.AbsoluteSize.Y/am.UIScale"
+    local newSz = '(function()local l=at.Outline.Content:FindFirstChildOfClass("UIListLayout")local y=l and l.AbsoluteContentSize.Y or 0 return math.max(y,at.Outline.Content.AbsoluteSize.Y)end)()/am.UIScale'
+    local countSz = 0
+    if src:find(oldSz, 1, true) then
+        local parts = {}
+        local rest = src
+        while true do
+            local p = rest:find(oldSz, 1, true)
+            if not p then
+                parts[#parts + 1] = rest
+                break
+            end
+            parts[#parts + 1] = rest:sub(1, p - 1)
+            parts[#parts + 1] = newSz
+            rest = rest:sub(p + #oldSz)
+            countSz = countSz + 1
+        end
+        src = table.concat(parts)
+        print("[Noxar] WindUI Section Open size patched x" .. countSz)
+    else
+        warn("[Noxar] WindUI Section Open size patch target not found")
+    end
+
     local fn, err = (loadstring or load)(src)
     if not fn then
         error("[Noxar] WindUI compile error: " .. tostring(err))
@@ -415,10 +478,14 @@ function Ui.notify(title, content, duration)
     end)
 end
 
+Ui._cache = {}
+
 function Ui.set(name, text)
     local entry = Ui.labels[name]
     if not entry then return end
     local s = tostring(text or "")
+    if Ui._cache[name] == s then return end
+    Ui._cache[name] = s
     pcall(function()
         if entry.SetDesc then
             entry:SetDesc(s)
@@ -4423,7 +4490,7 @@ function ArenaPlay.choose(res)
     return list[1] and list[1].info or nil
 end
 
-function ArenaPlay.step()
+function ArenaPlay.step(sessionId)
     if State.inArena or State.battleKind == "arena" or os.clock() < ArenaPlay.NextAt then
         return
     end
@@ -4447,6 +4514,9 @@ function ArenaPlay.step()
     local target = ArenaPlay.choose(res)
     local tries = 0
     while not target and tries < Settings.ArenaRefreshTries do
+        if sessionId and not Session.alive("AutoArena", sessionId) then
+            return
+        end
         tries = tries + 1
         local again = Net.call("Arena", "refresh")
         if again and again.ok then
@@ -4454,6 +4524,9 @@ function ArenaPlay.step()
             target = ArenaPlay.choose(res)
         end
         task.wait(1)
+        if sessionId and not Session.alive("AutoArena", sessionId) then
+            return
+        end
     end
     if not target then
         ArenaPlay.Last = "Arena: no opponent within your limits | " .. summary
@@ -4588,8 +4661,8 @@ addFeature("AutoScrolls", {
 
 addFeature("AutoDupes", {
     Interval = 30,
-    Step = function()
-        local merged = Units.mergeDupes()
+    Step = function(id)
+        local merged = Units.mergeDupes(id)
         if merged > 0 then
             Units.last = "Merged dupes on " .. merged .. " fighters"
         end
@@ -4598,8 +4671,8 @@ addFeature("AutoDupes", {
 
 addFeature("AutoEvolve", {
     Interval = 60,
-    Step = function()
-        local evolved = Units.evolveAll()
+    Step = function(id)
+        local evolved = Units.evolveAll(id)
         if evolved > 0 then
             Units.last = "Evolved " .. evolved .. " fighters"
         end
@@ -4953,7 +5026,7 @@ end
 local PetExtra = { last = "idle" }
 
 -- Fuses spare copies into the best copy of each pet until it reaches the star goal.
-function PetExtra.fuse()
+function PetExtra.fuse(sessionId)
     local data, pets = State.data, Game.Pets
     if not (pets and pets.Defs and type(data.petBag) == "table") then return end
     local maxStars = math.min(tonumber(Settings.FuseStarGoal) or 5, tonumber(pets.MaxStars) or 5)
@@ -4969,6 +5042,9 @@ function PetExtra.fuse()
     local fused, failed = 0, 0
     local hardMax = tonumber(pets.MaxStars) or 5
     for _, list in pairs(groups) do
+        if sessionId and not Session.alive("AutoFusePets", sessionId) then
+            break
+        end
         -- Copies already at the goal are left alone: they are neither fused into nor used up.
         local open = {}
         for _, entry in ipairs(list) do
@@ -4993,6 +5069,9 @@ function PetExtra.fuse()
                 bottom = bottom - 1
             else
                 local spare = open[bottom]
+                if sessionId and not Session.alive("AutoFusePets", sessionId) then
+                    break
+                end
                 local res = Net.call("Pet", "fuse", keep.id, spare.id)
                 if res and res.ok then
                     fused = fused + 1
@@ -6199,10 +6278,14 @@ function Growth.craftMedals(id, need)
     end
 end
 
-function Growth.awaken()
+function Growth.awaken(sessionId, sessionName)
     local awakened = 0
     local message = "nothing ready"
+    local sessName = sessionName or "AutoAwaken"
     for _, id in ipairs(Growth.heroes(Settings.AwakenHeroes, false)) do
+        if sessionId and not Session.alive(sessName, sessionId) then
+            break
+        end
         local already = State.get("evo", {})[id]
         if not already then
             local request = Growth.query(Game.Defs.AwakenReq, id)
@@ -6230,9 +6313,10 @@ function Growth.awaken()
     return awakened
 end
 
-function Growth.grade(scopeOverride)
+function Growth.grade(scopeOverride, sessionId, sessionName)
     local merged = 0
     local maxStars = (Game.Defs and tonumber(Game.Defs.MaxStars)) or 5
+    local sessName = sessionName or "AutoGrade"
     local scope = scopeOverride or Settings.GradeScope or "All Owned"
     local targets
     if scope == "All Owned" then
@@ -6254,7 +6338,13 @@ function Growth.grade(scopeOverride)
         targets = Growth.heroes(Settings.GradeHeroes, false)
     end
     for _, id in ipairs(targets) do
+        if sessionId and not Session.alive(sessName, sessionId) then
+            break
+        end
         for _ = 1, maxStars do
+            if sessionId and not Session.alive(sessName, sessionId) then
+                break
+            end
             local data = State.data
             local owned, dupes = data.owned or {}, data.dupes or {}
             local stars = tonumber(owned[id]) or 0
@@ -6303,15 +6393,24 @@ function Growth.skillStep(id)
     return nil
 end
 
-function Growth.skills()
+function Growth.skills(sessionId)
     local spent = 0
     if not Game.SkillTree then
         return 0
     end
+    local function stillOn()
+        return not sessionId or Session.alive("AutoSkillPoints", sessionId)
+    end
     for _, id in ipairs(Growth.heroes(Settings.SkillHeroes, true)) do
+        if not stillOn() then
+            break
+        end
         local unlocked = Growth.query(Game.SkillTree.Unlocked, State.data, id)
         if unlocked then
             for _ = 1, 40 do
+                if not stillOn() then
+                    break
+                end
                 local free = tonumber(Growth.query(Game.SkillTree.Free, State.data, id)) or 0
                 if free <= 0 then
                     break
@@ -6435,9 +6534,15 @@ function Growth.crestSettle(hero, crest, accept)
     return result and result.ok
 end
 
-function Growth.crests()
+function Growth.crests(sessionId)
     if not Game.Crests then
         return 0
+    end
+    local function stillOn()
+        if not sessionId then
+            return true
+        end
+        return Session.alive("AutoCrests", sessionId)
     end
     local any, names, rollRarity = Growth.crestSpec()
     local pending = State.get("crestPending", nil)
@@ -6449,22 +6554,34 @@ function Growth.crests()
     local rolls, equipped = 0, 0
     local crestHeroes = Settings.CrestTeamOnly and Util.teamUnits() or Growth.heroes(Settings.CrestHeroes, true)
     for _, hero in ipairs(crestHeroes) do
+        if not stillOn() then
+            State.data.crestTokens = math.max(0, tokens)
+            return rolls
+        end
         local matched = Growth.crestDone(hero, any, names)
         while not matched and rolls < Settings.CrestRollsPerStep do
+            if not stillOn() then
+                State.data.crestTokens = math.max(0, tokens)
+                Growth.Last.crest = "Crests: stopped"
+                return rolls
+            end
             if tokens - cost < Settings.CrestKeep then
                 Growth.Last.crest = "Crests: keeping " .. Settings.CrestKeep .. " tokens"
+                State.data.crestTokens = math.max(0, tokens)
                 return rolls
             end
             local result = Net.call("Crest", "auto", { hero, rollRarity })
             local info = result and result.ok and result.res
             if type(info) ~= "table" then
                 Growth.Last.crest = "Crests: " .. tostring(result and result.msg or "roll failed")
+                State.data.crestTokens = math.max(0, tokens)
                 return rolls
             end
             rolls = rolls + 1
             tokens = tokens - cost
             if info.out then
                 Growth.Last.crest = "Crests: out of tokens"
+                State.data.crestTokens = math.max(0, tokens)
                 return rolls
             end
             local rolled = info.crest
@@ -6481,7 +6598,15 @@ function Growth.crests()
                 local definition = Game.Crests.Defs[rolled]
                 Growth.Last.crest = "Crests: " .. tostring(hero) .. " got " .. tostring(definition and definition.name or rolled)
             end
-            task.wait(Settings.CrestRollDelay)
+            local delay = tonumber(Settings.CrestRollDelay) or 0
+            if delay > 0 then
+                task.wait(delay)
+            end
+            if not stillOn() then
+                State.data.crestTokens = math.max(0, tokens)
+                Growth.Last.crest = "Crests: stopped"
+                return rolls
+            end
         end
     end
     State.data.crestTokens = math.max(0, tokens)
@@ -6519,15 +6644,19 @@ function Growth.limitPlan()
     end) or {}
 end
 
-function Growth.limitBreak()
+function Growth.limitBreak(sessionId)
     local broken = 0
     for _, item in ipairs(Growth.limitPlan()) do
-        if broken < 5 then
-            local result = Net.call("Gear", "limit", item.Uid, item.Picks)
-            if result and result.ok then
-                broken = broken + 1
-                task.wait(0.3)
-            end
+        if broken >= 5 then
+            break
+        end
+        if sessionId and not Session.alive("AutoLimitBreak", sessionId) then
+            break
+        end
+        local result = Net.call("Gear", "limit", item.Uid, item.Picks)
+        if result and result.ok then
+            broken = broken + 1
+            task.wait(0.3)
         end
     end
     Growth.Last.limit = broken > 0 and ("Limit Break: " .. broken .. " gear") or "Limit Break: nothing eligible"
@@ -6557,25 +6686,32 @@ function Growth.reforgePlan()
     end) or {}
 end
 
-function Growth.reforge()
+function Growth.reforge(sessionId)
     local done = 0
     for _, item in ipairs(Growth.reforgePlan()) do
-        if done < 3 then
-            if (tonumber(State.get("ore", 0)) or 0) < item.Cost then
-                Growth.Last.reforge = "Reforge: not enough ore"
-                return done
-            end
-            local result = Net.call("Gear", "autoreforge", { item.Uid, Settings.ReforgeTier })
-            if not (result and result.ok) then
-                Growth.Last.reforge = "Reforge: " .. tostring(result and result.msg or "stopped")
-                return done
-            end
-            done = done + 1
-            if type(result.extra) == "table" and result.extra.out then
-                Growth.Last.reforge = "Reforge: out of ore"
-                return done
-            end
-            task.wait(0.3)
+        if done >= 3 then
+            break
+        end
+        if sessionId and not Session.alive("AutoReforge", sessionId) then
+            break
+        end
+        if (tonumber(State.get("ore", 0)) or 0) < item.Cost then
+            Growth.Last.reforge = "Reforge: not enough ore"
+            return done
+        end
+        local result = Net.call("Gear", "autoreforge", { item.Uid, Settings.ReforgeTier })
+        if not (result and result.ok) then
+            Growth.Last.reforge = "Reforge: " .. tostring(result and result.msg or "stopped")
+            return done
+        end
+        done = done + 1
+        if type(result.extra) == "table" and result.extra.out then
+            Growth.Last.reforge = "Reforge: out of ore"
+            return done
+        end
+        task.wait(0.3)
+        if sessionId and not Session.alive("AutoReforge", sessionId) then
+            break
         end
     end
     Growth.Last.reforge = done > 0 and ("Reforge: " .. done .. " gear") or "Reforge: every worn gear is at the tier"
@@ -6676,8 +6812,18 @@ function Growth.dropSell(force)
     end
     return sold
 end
-Units.mergeDupes = Growth.grade
-Units.evolveAll = Growth.awaken
+Units.mergeDupes = function(sessionId)
+    if type(sessionId) == "number" then
+        return Growth.grade(nil, sessionId, "AutoDupes")
+    end
+    return Growth.grade(sessionId)
+end
+Units.evolveAll = function(sessionId)
+    if type(sessionId) == "number" then
+        return Growth.awaken(sessionId, "AutoEvolve")
+    end
+    return Growth.awaken(sessionId)
+end
 
 local PetSkin = {
     Sprite = nil,
@@ -8662,6 +8808,146 @@ local Tabs = {
     Misc      = Window:Tab({ Title = "Misc",      Icon = "settings" }),
 }
 
+-- Section layout fix.
+-- Root causes we hit:
+--   1) WindUI Open() can animate toward a 0 height, then a later resize is lost.
+--   2) Content stayed Visible=false if the creation defer ran before Expandable.
+--   3) Our own forceSize sometimes overwrote a good Open() with a bad height
+--      (Top.AbsoluteSize 0 / UIScale), leaving a large empty box.
+-- Policy: reveal Content, let WindUI Open(true) own the size, only fall back
+-- to a manual height if Open errors. Re-fit one frame after every control.
+do
+    local ELEMENT_METHODS = {
+        "Paragraph", "Button", "Toggle", "Slider", "ProgressBar", "Keybind",
+        "Input", "Dropdown", "Code", "Colorpicker", "Divider", "Space",
+        "Image", "Group", "HStack", "VStack", "Viewport",
+    }
+
+    local function showContent(sec)
+        pcall(function()
+            local frame = sec.ElementFrame
+            local outline = frame and frame.Outline
+            local content = outline and outline.Content
+            if content then
+                content.Visible = true
+            end
+        end)
+    end
+
+    -- Manual height ONLY when WindUI Open fails. Keep Top from reading as 0.
+    local function emergencySize(sec)
+        pcall(function()
+            local frame = sec.ElementFrame
+            if not frame then return end
+            local outline = frame.Outline
+            local content = outline and outline.Content
+            if not content then return end
+            content.Visible = true
+            local layout = content:FindFirstChildOfClass("UIListLayout")
+            local contentY = 0
+            if layout then
+                contentY = layout.AbsoluteContentSize.Y
+            end
+            if contentY <= 0 then
+                contentY = content.AbsoluteSize.Y
+            end
+            local topY = outline.Top.AbsoluteSize.Y
+            if topY < 40 then
+                topY = 48 -- HeaderSize fallback so content is not shoved under the bar
+            end
+            content.Position = UDim2.new(0, 0, 0, topY + 10)
+            local h
+            if sec.Opened then
+                h = topY + contentY + 10
+            else
+                h = topY
+            end
+            if h > 0 then
+                frame.AutomaticSize = "None"
+                frame.Size = UDim2.new(frame.Size.X.Scale, frame.Size.X.Offset, 0, h)
+            end
+        end)
+    end
+
+    local function applyOpen(sec, origOpen)
+        showContent(sec)
+        local ok, err = pcall(origOpen, sec, true)
+        if not ok then
+            warn("[Noxar] Section Open: " .. tostring(err))
+            emergencySize(sec)
+        end
+    end
+
+    -- One frame later layout is live: reveal + instant Open only (no Open on closed).
+    local function scheduleRefit(sec, origOpen)
+        task.spawn(function()
+            task.wait()
+            pcall(function()
+                showContent(sec)
+                if sec.Opened then
+                    applyOpen(sec, origOpen)
+                end
+            end)
+        end)
+    end
+
+    local function armSection(sec)
+        if type(sec) ~= "table" or sec.__noxarArmed then
+            return sec
+        end
+        sec.__noxarArmed = true
+        local origOpen = sec.Open
+        local origClose = sec.Close
+        if type(origOpen) ~= "function" then
+            return sec
+        end
+
+        sec.Open = function(self, instant)
+            applyOpen(self, origOpen)
+            scheduleRefit(self, origOpen)
+        end
+
+        if type(origClose) == "function" then
+            sec.Close = function(self, instant)
+                local ok, err = pcall(origClose, self, true)
+                if not ok then
+                    warn("[Noxar] Section Close: " .. tostring(err))
+                end
+            end
+        end
+
+        for _, name in ipairs(ELEMENT_METHODS) do
+            local orig = sec[name]
+            if type(orig) == "function" then
+                sec[name] = function(self, ...)
+                    local result = orig(self, ...)
+                    showContent(self)
+                    scheduleRefit(self, origOpen)
+                    return result
+                end
+            end
+        end
+
+        if sec.Opened then
+            showContent(sec)
+            scheduleRefit(sec, origOpen)
+        else
+            showContent(sec)
+        end
+        return sec
+    end
+
+    for _, tab in pairs(Tabs) do
+        if type(tab) == "table" and type(tab.Section) == "function" then
+            local origSection = tab.Section
+            tab.Section = function(self, ...)
+                local sec = origSection(self, ...)
+                return armSection(sec)
+            end
+        end
+    end
+end
+
 Window:SelectTab(1)
 
 -- Tabs are built lazily: each tab's content is created the first time the
@@ -8669,43 +8955,140 @@ Window:SelectTab(1)
 -- dropdown's full option list) is what froze low-end devices on execute.
 local uiBuildQueue = {}
 local uiBuiltTabs = {}
+local uiNeedsRefresh = {}
+local uiBuildOrder = {}
+local uiBuildActive = false
+
 local function buildTab(name, fn)
     table.insert(uiBuildQueue, { name = name, fn = fn })
 end
 
-local function ensureTabBuilt(index)
-    if uiBuiltTabs[index] then return end
-    local job = uiBuildQueue[index]
-    if not job then return end
-    uiBuiltTabs[index] = true
-    local ok, err = pcall(job.fn)
-    if not ok then
-        warn("[Noxar] Tab build error (" .. tostring(job.name) .. "): " .. tostring(err))
-        pcall(function()
-            Ui.notify("UI Build Error", tostring(job.name) .. ": " .. tostring(err), 10)
-        end)
+local function refreshTabSections(index)
+    local tm = Window and Window.TabModule
+    local tab = tm and tm.Tabs and tm.Tabs[index]
+    if not tab then return end
+    task.spawn(function()
+        task.wait()
+        local elements = tab.Elements
+        if type(elements) ~= "table" then return end
+        -- Pass 1: force Content visible so layout can compute AbsoluteSize.
+        for _, el in pairs(elements) do
+            if type(el) == "table" and el.Opened then
+                pcall(function()
+                    local frame = el.ElementFrame
+                    local outline = frame and frame.Outline
+                    local content = outline and outline.Content
+                    if content then
+                        content.Visible = true
+                    end
+                end)
+            end
+        end
+        -- Pass 2: one frame later AbsoluteSize is live — size the section.
+        task.wait()
+        for _, el in pairs(elements) do
+            if type(el) == "table" and type(el.Open) == "function" and el.Opened then
+                pcall(function()
+                    local frame = el.ElementFrame
+                    local outline = frame and frame.Outline
+                    local content = outline and outline.Content
+                    if content then
+                        content.Visible = true
+                    end
+                    el:Open(true)
+                end)
+            end
+        end
+    end)
+end
+
+local function pumpTabBuilds()
+    if uiBuildActive then return end
+    local index
+    while true do
+        index = table.remove(uiBuildOrder, 1)
+        if not index then return end
+        if not uiBuiltTabs[index] and uiBuildQueue[index] then
+            break
+        end
     end
+    uiBuildActive = true
+    uiBuiltTabs[index] = true
+    local job = uiBuildQueue[index]
+    task.spawn(function()
+        if job then
+            local ok, err = pcall(job.fn)
+            if not ok then
+                warn("[Noxar] Tab build error (" .. tostring(job.name) .. "): " .. tostring(err))
+                pcall(function()
+                    Ui.notify("UI Build Error", tostring(job.name) .. ": " .. tostring(err), 10)
+                end)
+            end
+            local tm = Window.TabModule
+            local selected = tm and tm.SelectedTab == index
+            if not selected then
+                uiNeedsRefresh[index] = true
+            else
+                refreshTabSections(index)
+            end
+            -- Second pass after the build thread finishes: all controls for
+            -- this tab exist, so every open section can take its full height.
+            task.spawn(function()
+                task.wait()
+                refreshTabSections(index)
+            end)
+        end
+        uiBuildActive = false
+        pumpTabBuilds()
+    end)
+end
+
+local function requestTabBuild(index, priority)
+    if not index or uiBuiltTabs[index] then return end
+    if not uiBuildQueue[index] then return end
+    for i = #uiBuildOrder, 1, -1 do
+        if uiBuildOrder[i] == index then
+            table.remove(uiBuildOrder, i)
+        end
+    end
+    if priority then
+        table.insert(uiBuildOrder, 1, index)
+    else
+        table.insert(uiBuildOrder, index)
+    end
+    pumpTabBuilds()
 end
 
 local function runUiBuildQueue()
     task.spawn(function()
-        -- Let the main chunk finish (bootstrap, update loop) before any UI work.
         task.wait(0.1)
 
-        -- Hook first so tab clicks during the initial build are not missed.
         local tm = Window.TabModule
         if tm and tm.SelectTab and not tm.__noxarLazyHook then
             tm.__noxarLazyHook = true
             local origSelect = tm.SelectTab
             tm.SelectTab = function(self, index)
                 local result = origSelect(self, index)
-                task.spawn(ensureTabBuilt, index)
+                task.spawn(function()
+                    requestTabBuild(index, true)
+                    if uiBuiltTabs[index] then
+                        uiNeedsRefresh[index] = nil
+                        refreshTabSections(index)
+                    end
+                end)
                 return result
             end
         end
 
-        -- Build only the tab that is currently open (Main on first load).
-        ensureTabBuilt(Window.CurrentTab or 1)
+        local current = Window.CurrentTab or 1
+        requestTabBuild(current, true)
+
+        -- Background-build the rest one at a time so switches stay smooth.
+        for i = 1, #uiBuildQueue do
+            if i ~= current then
+                requestTabBuild(i, false)
+            end
+        end
 
         Ui.notify("Noxar", "UI ready. Features 2-9 loaded.", 5)
     end)
@@ -9591,19 +9974,107 @@ buildTab("Character", function()
     Ui.label(crestSec, "growth_crest", "Crests: idle")
     crestSec:Toggle({ Title = "Auto Crests", Value = false, Callback = Ui.toggle("AutoCrests") })
     task.wait(0) -- yield: keep game responsive while UI builds
+
     crestSec:Dropdown({
-        Title = "Crest Target Rarity",
-        Values = { "Common", "Uncommon", "Rare", "Epic", "Legendary", "Mythic" },
-        Value = "Epic",
+        Title = "Roll For",
+        Desc = "Equipped Team follows your current team. Selected Units uses the unit list below.",
+        Values = { "Equipped Team", "Selected Units" },
+        Value = Settings.CrestTeamOnly and "Equipped Team" or "Selected Units",
         Callback = function(v)
-            local name = Pick.list(v, { "Epic" })[1]
-            local map = { Common=1, Uncommon=2, Rare=3, Epic=4, Legendary=5, Mythic=6 }
-            Settings.CrestTarget = map[name] or 4
+            local name = Pick.list(v, { "Selected Units" })[1]
+            Settings.CrestTeamOnly = (name == "Equipped Team")
         end,
     })
     task.wait(0) -- yield: keep game responsive while UI builds
-    crestSec:Toggle({ Title = "Team Only (Crests)", Value = Settings.CrestTeamOnly, Callback = function(v) Settings.CrestTeamOnly = v == true end })
+
+    do
+        local heroIdByName = {}
+        local heroNameList = {}
+        for id, def in pairs(Game.Defs and Game.Defs.Chars or {}) do
+            local label = (Util.heroLabel and Util.heroLabel(id, def)) or def.name or tostring(id)
+            if not label:find("Test", 1, true) then
+                heroIdByName[label] = id
+                table.insert(heroNameList, label)
+            end
+        end
+        table.sort(heroNameList, function(a, b) return a:lower() < b:lower() end)
+        local defaultHeroNames = {}
+        for _, id in ipairs(Settings.CrestHeroes or {}) do
+            local def = Game.Defs and Game.Defs.Chars and Game.Defs.Chars[id]
+            local label = (Util.heroLabel and Util.heroLabel(id, def)) or (def and def.name) or tostring(id)
+            table.insert(defaultHeroNames, label)
+        end
+        crestSec:Dropdown({
+            Title = "Units",
+            Desc = "Used when Roll For = Selected Units. Nothing picked = your team.",
+            Values = heroNameList,
+            Value = defaultHeroNames,
+            Multi = true,
+            SearchBarEnabled = true,
+            Callback = function(v)
+                local ids = {}
+                for _, name in ipairs(Pick.list(v)) do
+                    local id = heroIdByName[name]
+                    if id then
+                        table.insert(ids, id)
+                    end
+                end
+                Settings.CrestHeroes = ids
+            end,
+        })
+    end
     task.wait(0) -- yield: keep game responsive while UI builds
+
+    crestSec:Dropdown({
+        Title = "Crest Target Rarity",
+        Values = { "Common", "Epic", "Legendary", "Mythic", "Secret" },
+        Value = (Settings.CrestTarget or 2) >= 5 and "Secret"
+            or (Settings.CrestTarget or 2) >= 4 and "Mythic"
+            or (Settings.CrestTarget or 2) >= 3 and "Legendary"
+            or "Epic",
+        Callback = function(v)
+            local name = Pick.list(v, { "Epic" })[1]
+            Settings.CrestTarget = Pick.crestRarities[name] or 2
+        end,
+    })
+    task.wait(0) -- yield: keep game responsive while UI builds
+
+    do
+        local crestIdByName = {}
+        local crestNameList = {}
+        for _, id in ipairs(Game.Crests and Game.Crests.Order or {}) do
+            local definition = Game.Crests.Defs and Game.Crests.Defs[id]
+            local name = tostring(definition and definition.name or id)
+            crestIdByName[name] = id
+            table.insert(crestNameList, name)
+        end
+        table.sort(crestNameList, function(a, b) return a:lower() < b:lower() end)
+        local defaultCrestNames = {}
+        for id in pairs(Settings.CrestNames or {}) do
+            local definition = Game.Crests.Defs and Game.Crests.Defs[id]
+            table.insert(defaultCrestNames, tostring(definition and definition.name or id))
+        end
+        crestSec:Dropdown({
+            Title = "Only These Crests",
+            Desc = "Nothing picked = any crest of the target rarity.",
+            Values = crestNameList,
+            Value = defaultCrestNames,
+            Multi = true,
+            SearchBarEnabled = true,
+            Callback = function(v)
+                local set = {}
+                for _, name in ipairs(Pick.list(v)) do
+                    local id = crestIdByName[name]
+                    if id then
+                        set[id] = true
+                    end
+                end
+                Settings.CrestNames = set
+            end,
+        })
+    end
+    task.wait(0) -- yield: keep game responsive while UI builds
+
     crestSec:Slider({
         Title = "Keep Crest Tokens",
         Step = 1,
@@ -9620,6 +10091,7 @@ buildTab("Character", function()
     task.wait(0) -- yield: keep game responsive while UI builds
     crestSec:Slider({
         Title = "Roll Delay (s)",
+        Desc = "Lower = faster rolls. Stop is immediate when Auto Crests is turned off.",
         Step = 0.05,
         Value = { Min = 0, Max = 2, Default = Settings.CrestRollDelay or 0.25 },
         Callback = function(v) Settings.CrestRollDelay = tonumber(v) or 0.25 end,
@@ -9653,7 +10125,7 @@ if not Hub.Features.AutoAwaken then
     addFeature("AutoAwaken", { Interval = 15, Step = Growth.awaken })
 end
 if not Hub.Features.AutoGrade then
-    addFeature("AutoGrade", { Interval = 15, Step = function() Growth.grade() end })
+    addFeature("AutoGrade", { Interval = 15, Step = function(id) Growth.grade(nil, id) end })
 end
 
 --==============================================--
@@ -11245,12 +11717,27 @@ function Hub.Unload()
     for _, feature in pairs(Hub.Features) do
         pcall(function() feature.Disable() end)
     end
+    pcall(function()
+        if Units and Units.BadgeConn then
+            Units.BadgeConn:Disconnect()
+            Units.BadgeConn = nil
+            Units.BadgeHookedGrid = nil
+        end
+    end)
+    pcall(function()
+        if PetSkin and PetSkin.release then
+            PetSkin.release()
+        end
+    end)
     cleanupAll()
     pcall(function()
         if Window and Window.Destroy then
             Window:Destroy()
         end
     end)
+    if Ui and Ui._cache then
+        table.clear(Ui._cache)
+    end
     if Env.Root[Env.Key] == Hub then
         Env.Root[Env.Key] = nil
     end
