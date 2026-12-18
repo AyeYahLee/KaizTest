@@ -82,6 +82,7 @@ local CONFIG = {
     CookAutoStart = false,               -- Auto cook on when the script starts (first run only)
     EatAutoStart = false,                -- Auto eat on when the script starts (first run only)
     EatBelow = 30,                       -- eat the next food when the running one has less than this many seconds left
+    DeepAfkScan = false,                 -- true = also search all of memory for other copies of the AFK check (heavy on phones)
 }
 
 --========================--
@@ -113,7 +114,19 @@ local function startLoop(name, body)
     Loops[name] = (Loops[name] or 0) + 1
     local id = Loops[name]
     local function isAlive()
-        return App.alive and Loops[name] == id
+        if not App.alive or Loops[name] ~= id then
+            return false
+        end
+        -- orphan check: if the window was removed from outside (a newer copy of this script cleaning up, or the
+        -- game), nobody can control this copy any more, so it shuts itself down instead of running unseen
+        local window = App.gui
+        if window and not window.Parent then
+            if App.Unload then
+                task.defer(App.Unload)
+            end
+            return false
+        end
+        return true
     end
     task.spawn(body, isAlive)
 end
@@ -238,11 +251,17 @@ end
 function Data.get()
     local source = Data.source
     if not source then return nil end
+    local now = os.clock()
+    if Data.cached and now - (Data.cachedAt or 0) < 0.4 then
+        return Data.cached -- the window, Auto Summon and the food loops all ask: one read serves them all
+    end
     local ok, data = pcall(function()
         if not source.IsLoaded() then return nil end
         return source.Get()
     end)
-    return ok and type(data) == "table" and data or nil
+    data = ok and type(data) == "table" and data or nil
+    Data.cached, Data.cachedAt = data, now
+    return data
 end
 
 --========================--
@@ -290,12 +309,23 @@ function Afk.applyPatch(isAlive)
     if Afk.scanning or #Afk.patched > 0 then return end
     Afk.scanning = true
     patchTarget(Game.waitDefs(isAlive))
-    -- the copy the game itself holds, for executors that give scripts their own
-    if typeof(getgc) == "function" then
+    -- The module we required is normally the very table the game uses (the same module cache), and then we are
+    -- done. Only when that did not work (or CONFIG.DeepAfkScan is on) we look for the game's own copy.
+    -- getgc(true) lists every object in memory, which is heavy on a phone, so it yields while it works and
+    -- stops at once when Anti AFK is turned off.
+    if (#Afk.patched == 0 or CONFIG.DeepAfkScan) and typeof(getgc) == "function" then
         pcall(function()
-            for _, object in ipairs(getgc(true)) do
+            local objects = getgc(true)
+            for index = 1, #objects do
+                if not (Afk.enabled and isAlive()) then
+                    break
+                end
+                local object = objects[index]
                 if type(object) == "table" then
                     patchTarget(object)
+                end
+                if index % 3000 == 0 then
+                    task.wait()
                 end
             end
         end)
@@ -385,7 +415,7 @@ end
 --========================--
 -- Server calls           --
 --========================--
-local Net = { hung = 0 }
+local Net = { hung = 0, hungAt = 0 }
 
 function Net.get(name)
     local folder = ReplicatedStorage:FindFirstChild("Remotes")
@@ -395,7 +425,11 @@ end
 -- InvokeServer with a timeout. Returns (resultTable, message) or (nil, errorText).
 function Net.invoke(remote, timeout, ...)
     if Net.hung >= 3 then
-        return nil, "server is not answering"
+        -- the server may never answer those calls. Try again every 2 minutes instead of being stuck for good
+        if os.clock() - Net.hungAt < 120 then
+            return nil, "server is not answering"
+        end
+        Net.hung = 2
     end
     local args = table.pack(...)
     local finished, timedOut, ok, value = false, false, false, nil
@@ -403,7 +437,7 @@ function Net.invoke(remote, timeout, ...)
         ok, value = pcall(remote.InvokeServer, remote, table.unpack(args, 1, args.n))
         finished = true
         if timedOut then
-            Net.hung = Net.hung - 1 -- the late answer finally arrived
+            Net.hung = math.max(0, Net.hung - 1) -- the late answer finally arrived
         end
     end)
     local startedAt = os.clock()
@@ -413,6 +447,7 @@ function Net.invoke(remote, timeout, ...)
     if not finished then
         timedOut = true
         Net.hung = Net.hung + 1
+        Net.hungAt = os.clock()
         return nil, App.alive and "server did not answer" or "unloaded"
     end
     if not ok then
@@ -647,6 +682,10 @@ function Summon.autoStep()
         return 3, "idle"
     end
     local gems = tonumber(data.gems) or 0
+    if #Settings.banners == 0 or #Settings.tiers == 0 or #Settings.counts == 0 then
+        Summon.last = "Pick a banner, a tier and a pull size"
+        return 3, "idle"
+    end
     local plan, cheapest, anyBanner = Summon.plan(data, defs, gems)
     if not plan then
         if anyBanner then
@@ -1149,6 +1188,33 @@ local function setText(label, text, color)
     end
 end
 
+-- remove windows an older copy may have left behind (a copy that could not unload cleanly)
+do
+    local containers = {}
+    if typeof(gethui) == "function" then
+        local okHui, hui = pcall(gethui)
+        if okHui and hui then
+            table.insert(containers, hui)
+        end
+    end
+    pcall(function()
+        table.insert(containers, game:GetService("CoreGui"))
+    end)
+    local playerGui = Player:FindFirstChildOfClass("PlayerGui")
+    if playerGui then
+        table.insert(containers, playerGui)
+    end
+    for _, container in ipairs(containers) do
+        pcall(function()
+            for _, child in ipairs(container:GetChildren()) do
+                if child.Name == "AntiAfkOnline" and child:IsA("ScreenGui") then
+                    child:Destroy()
+                end
+            end
+        end)
+    end
+end
+
 local gui = new("ScreenGui", {
     Name = "AntiAfkOnline",
     ResetOnSpawn = false,
@@ -1166,6 +1232,7 @@ end
 if not gui.Parent then
     gui.Parent = Player:WaitForChild("PlayerGui")
 end
+App.gui = gui
 
 -- fit small phone screens
 local camera = workspace.CurrentCamera
@@ -1771,6 +1838,9 @@ function App.Unload()
     if not App.alive then return end
     pcall(Save.flush) -- first, while the switches still show what you picked
     App.alive = false
+    if App.StopDrag then
+        App.StopDrag()
+    end
     for name in pairs(Loops) do
         stopLoop(name)
     end
@@ -1785,33 +1855,43 @@ function App.Unload()
 end
 connect(closeButton.Activated, App.Unload)
 
--- drag (mouse and touch)
-local dragging, dragStart, startPosition = false, nil, nil
+-- drag (mouse and touch). The movement listener only exists while a drag is going on, so nothing runs
+-- on every mouse move the rest of the time.
+local drag = { move = nil, finish = nil }
+
+local function stopDrag()
+    if drag.move then
+        drag.move:Disconnect()
+        drag.move = nil
+    end
+    if drag.finish then
+        drag.finish:Disconnect()
+        drag.finish = nil
+    end
+end
+App.StopDrag = stopDrag
 
 connect(bar.InputBegan, function(input)
     if input.UserInputType == Enum.UserInputType.MouseButton1
         or input.UserInputType == Enum.UserInputType.Touch then
-        dragging = true
-        dragStart = input.Position
-        startPosition = main.Position
-        local changed
-        changed = input.Changed:Connect(function()
-            if input.UserInputState == Enum.UserInputState.End then
-                dragging = false
-                changed:Disconnect()
+        stopDrag()
+        local dragStart = input.Position
+        local startPosition = main.Position
+        drag.move = UserInputService.InputChanged:Connect(function(moved)
+            if moved.UserInputType == Enum.UserInputType.MouseMovement
+                or moved.UserInputType == Enum.UserInputType.Touch then
+                local delta = moved.Position - dragStart
+                main.Position = UDim2.new(
+                    startPosition.X.Scale, startPosition.X.Offset + delta.X,
+                    startPosition.Y.Scale, startPosition.Y.Offset + delta.Y
+                )
             end
         end)
-    end
-end)
-
-connect(UserInputService.InputChanged, function(input)
-    if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
-        or input.UserInputType == Enum.UserInputType.Touch) then
-        local delta = input.Position - dragStart
-        main.Position = UDim2.new(
-            startPosition.X.Scale, startPosition.X.Offset + delta.X,
-            startPosition.Y.Scale, startPosition.Y.Offset + delta.Y
-        )
+        drag.finish = input.Changed:Connect(function()
+            if input.UserInputState == Enum.UserInputState.End then
+                stopDrag()
+            end
+        end)
     end
 end)
 
@@ -1903,7 +1983,10 @@ end)
 
 startLoop("ui", function(isAlive)
     while isAlive() do
-        pcall(refresh)
+        -- nobody sees the numbers while the window is hidden or minimized, so skip the work then
+        if main.Visible and not minimized then
+            pcall(refresh)
+        end
         sleep(1, isAlive)
     end
 end)
