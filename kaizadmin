@@ -26,9 +26,18 @@
 
     FPS LIMIT: setfpscap(CONFIG.FpsCap). Turning it off (or unloading) puts the old cap back.
 
+    FOOD (Shared.Ramen + the Ramen remote, copied from the game's own kitchen screen)
+      - ingredients are data.ingr[id], cooked foods data.foods[mealId], the running food data.meal = {k, untilT}
+      - cook: Remotes.Ramen:InvokeServer("cook", mealId, count)      -> { ok = true } or { ok = false, msg }
+      - eat:  Remotes.Ramen:InvokeServer("eat", mealId, confirm)     -> { ok, left, stacked }
+              or { need = "replace" } when a DIFFERENT food is running. Auto eat never replaces a running food.
+      - a food lasts 1 hour (Ramen.Duration), the same food stacks up to 5 hours (Ramen.MaxTime)
+      - Auto eat eats the next one when the running one has less than CONFIG.EatBelow seconds left.
+        Auto cook keeps "Keep in bag" foods of the picked kind in your bag, as far as your ingredients go.
+
     SAVED SETTINGS (needs writefile + readfile in your executor)
-      - the 4 switches, Wait for chosen mythic (and its picks), Banner, Summon tier, Pull size and Keep gems
-        are written to CONFIG.SaveFile
+      - the switches, Wait for chosen mythic (and its picks), Banner, Summon tier, Pull size, Keep gems,
+        Auto cook, Auto eat, the food pick and Keep in bag are written to CONFIG.SaveFile
         (in your executor's workspace folder) about 2 seconds after you change something
       - the next time the script starts it reads that file back
       - once the file exists it wins over the CONFIG auto-start values; delete the file to go back to them
@@ -70,6 +79,9 @@ local CONFIG = {
     ToggleKey = Enum.KeyCode.RightShift, -- hide / show the window (PC)
     SaveSettings = true,                 -- remember switches and picks between sessions
     SaveFile = "AntiAfkSummon.json",     -- file name in the executor's workspace folder
+    CookAutoStart = false,               -- Auto cook on when the script starts (first run only)
+    EatAutoStart = false,                -- Auto eat on when the script starts (first run only)
+    EatBelow = 30,                       -- eat the next food when the running one has less than this many seconds left
 }
 
 --========================--
@@ -141,7 +153,7 @@ end
 --========================--
 -- Game access            --
 --========================--
-local Game = { Defs = nil, defsReady = false }
+local Game = { Defs = nil, defsReady = false, Ramen = nil, ramenReady = false }
 
 local function requireGame(path)
     local previous = getthreadidentity and getthreadidentity()
@@ -170,6 +182,14 @@ function Game.waitDefs(isAlive)
         task.wait(0.2)
     end
     return Game.Defs
+end
+
+-- same for the kitchen module (Shared.Ramen)
+function Game.waitRamen(isAlive)
+    while not Game.ramenReady and isAlive() do
+        task.wait(0.2)
+    end
+    return Game.Ramen
 end
 
 -- account data (gems, owned units...). We only ever READ from the game's table.
@@ -414,6 +434,8 @@ local Settings = {
     reserve = 0,
     gate = false, -- Standard only rolls while its featured mythic is one of "wanted"
     wanted = {},  -- unit keys picked for that
+    food = { "taiyaki" }, -- the food Auto cook / Auto eat keep going (meal id)
+    foodStock = 24,       -- Auto cook keeps this many of it in the bag (0 = do not cook)
     delay = math.max(1, tonumber(CONFIG.SummonDelay) or 2.5),
 }
 
@@ -715,6 +737,229 @@ function Summon.setFree(on)
 end
 
 --========================--
+-- Food (ramen kitchen)   --
+--========================--
+-- Your kitchen data is READ by hand from the same fields the game's Shared.Ramen functions read, so no game
+-- function is called from here (only its tables: MealById, Meals, MaxStack, Duration).
+-- Changing anything happens through the same two Ramen remote calls the kitchen screen makes.
+local Food = {
+    cook = false,
+    eat = false,
+    cooked = 0,        -- foods cooked this session
+    eaten = 0,         -- foods eaten this session
+    blockedUntil = 0,  -- no eating before this os.clock() (after an eat, until the game's data has caught up)
+    lastCook = "off",
+    lastEat = "off",
+    warned = false,    -- the window problem message is only printed once
+}
+
+-- the food picked in the window: returns (id, mealTable) or nil
+function Food.pick()
+    local ramen = Game.Ramen
+    local id = Settings.food[1]
+    if type(id) == "string" and ramen and type(ramen.MealById) == "table" and type(ramen.MealById[id]) == "table" then
+        return id, ramen.MealById[id]
+    end
+    return nil
+end
+
+-- server time in seconds (the game stores food end times as server timestamps)
+function Food.now()
+    local ok, now = pcall(function()
+        return workspace:GetServerTimeNow()
+    end)
+    if ok and type(now) == "number" then
+        return now
+    end
+    return os.time()
+end
+
+function Food.timeText(seconds)
+    seconds = math.max(0, math.floor(tonumber(seconds) or 0))
+    if seconds >= 3600 then
+        return string.format("%d:%02d:%02d", math.floor(seconds / 3600), math.floor(seconds % 3600 / 60), seconds % 60)
+    end
+    return string.format("%d:%02d", math.floor(seconds / 60), seconds % 60)
+end
+
+-- how many of a food are in the bag (data.foods[id])
+function Food.inBag(data, id)
+    local foods = type(data) == "table" and data.foods
+    local count = type(foods) == "table" and tonumber(foods[id]) or 0
+    return math.max(0, math.floor(count or 0))
+end
+
+-- how many of a food the ingredients (data.ingr) allow, counting the room left in the bag
+function Food.maxCook(data, meal)
+    local ingredients = type(data) == "table" and data.ingr
+    if type(ingredients) ~= "table" or type(meal) ~= "table" or type(meal.cost) ~= "table" then
+        return 0
+    end
+    local ramen = Game.Ramen
+    local most = math.max(0, (tonumber(ramen and ramen.MaxStack) or 9999) - Food.inBag(data, meal.id))
+    for ingredient, need in pairs(meal.cost) do
+        local have = math.max(0, math.floor(tonumber(ingredients[ingredient]) or 0))
+        most = math.min(most, math.floor(have / (tonumber(need) or 1)))
+    end
+    return most
+end
+
+-- the food that is running right now (data.meal = { k = mealId, untilT = end timestamp }):
+-- returns (mealTable, secondsLeft) or (nil, 0)
+function Food.active(data)
+    local ramen = Game.Ramen
+    local current = type(data) == "table" and data.meal
+    if type(current) ~= "table" or not (ramen and type(ramen.MealById) == "table") then
+        return nil, 0
+    end
+    local meal = ramen.MealById[current.k]
+    local left = (tonumber(current.untilT) or 0) - Food.now()
+    if type(meal) == "table" and left > 0 then
+        return meal, left
+    end
+    return nil, 0
+end
+
+-- one call to the Ramen remote. returns (resultTable, message) or (nil, errorText)
+function Food.call(...)
+    local remote = Net.get("Ramen")
+    if not (remote and remote:IsA("RemoteFunction")) then
+        return nil, "Ramen remote missing"
+    end
+    return Net.invoke(remote, CONFIG.SummonTimeout, ...)
+end
+
+-- one Auto cook check. returns seconds to wait
+function Food.cookStep()
+    local ramen, data = Game.Ramen, Data.get()
+    local id, meal = Food.pick()
+    if not (ramen and data) then
+        Food.lastCook = "Waiting for game data..."
+        return 3
+    end
+    if not id then
+        Food.lastCook = "Pick a food below"
+        return 5
+    end
+    local inBag = Food.inBag(data, id)
+    local room = math.min(Settings.foodStock - inBag, 100) -- foods still wanted (at most 100 per call)
+    if room < 1 then
+        Food.lastCook = string.format("Bag is stocked (%d %s)", inBag, meal.name)
+        return 15
+    end
+    local count = math.min(room, Food.maxCook(data, meal))
+    if count < 1 then
+        Food.lastCook = "Waiting for ingredients for " .. meal.name
+        return 20
+    end
+    local result, message = Food.call("cook", id, count)
+    if not result then
+        Food.lastCook = "Failed: " .. tostring(message)
+        return 30
+    end
+    if result.ok then
+        Food.cooked = Food.cooked + count
+        Food.lastCook = string.format("Cooked %d %s", count, meal.name)
+        return 6 -- gives the game's data time to update before the next check
+    end
+    Food.lastCook = "Failed: " .. string.upper(tostring(result.msg or "rejected"))
+    return 30
+end
+
+-- one Auto eat check. returns seconds to wait
+function Food.eatStep()
+    local ramen, data = Game.Ramen, Data.get()
+    local id, meal = Food.pick()
+    if not (ramen and data) then
+        Food.lastEat = "Waiting for game data..."
+        return 3
+    end
+    if not id then
+        Food.lastEat = "Pick a food below"
+        return 5
+    end
+    if os.clock() < Food.blockedUntil then
+        return 2
+    end
+    local active, left = Food.active(data)
+    if active and active.id ~= id then
+        Food.lastEat = string.format("%s is running - not replacing it", active.name)
+        return 20
+    end
+    local below = tonumber(CONFIG.EatBelow) or 30
+    if active and left > below then
+        Food.lastEat = string.format("%s running, %s left", meal.name, Food.timeText(left))
+        return math.max(1, math.min(10, left - below))
+    end
+    if Food.inBag(data, id) < 1 then
+        Food.lastEat = "No " .. meal.name .. " in the bag"
+        return 10
+    end
+    local result, message = Food.call("eat", id, false) -- false = no permission to replace a running food
+    if not result then
+        Food.lastEat = "Failed: " .. tostring(message)
+        return 30
+    end
+    if result.need == "replace" then
+        Food.lastEat = "Another food is running - not replacing it"
+        Food.blockedUntil = os.clock() + 30
+        return 30
+    end
+    if result.ok then
+        Food.eaten = Food.eaten + 1
+        Food.blockedUntil = os.clock() + 10
+        Food.lastEat = string.format("Ate %s (%s left)", meal.name, Food.timeText(result.left or tonumber(ramen.Duration) or 3600))
+        return 5
+    end
+    Food.lastEat = "Failed: " .. string.upper(tostring(result.msg or "rejected"))
+    return 30
+end
+
+function Food.setCook(on)
+    if Food.cook == on then return end
+    Food.cook = on
+    if not on then
+        stopLoop("food-cook")
+        Food.lastCook = "off"
+        return
+    end
+    Food.lastCook = "Starting..."
+    startLoop("food-cook", function(isAlive)
+        Game.waitRamen(isAlive)
+        while isAlive() do
+            local ok, pause = pcall(Food.cookStep)
+            if not ok then
+                Food.lastCook = "Error: " .. tostring(pause)
+                pause = 30
+            end
+            sleep(pause or 10, isAlive)
+        end
+    end)
+end
+
+function Food.setEat(on)
+    if Food.eat == on then return end
+    Food.eat = on
+    if not on then
+        stopLoop("food-eat")
+        Food.lastEat = "off"
+        return
+    end
+    Food.lastEat = "Starting..."
+    startLoop("food-eat", function(isAlive)
+        Game.waitRamen(isAlive)
+        while isAlive() do
+            local ok, pause = pcall(Food.eatStep)
+            if not ok then
+                Food.lastEat = "Error: " .. tostring(pause)
+                pause = 30
+            end
+            sleep(pause or 10, isAlive)
+        end
+    end)
+end
+
+--========================--
 -- Saved settings         --
 --========================--
 -- Keeps the switches and picks in a file in the executor's workspace folder.
@@ -779,6 +1024,10 @@ function Save.load()
         reserve = reserve and math.clamp(math.floor(reserve), 0, 1000000000) or nil,
         gate = cleanBool(raw.gate),
         mythics = cleanList(raw.mythics, nil, 30),
+        cook = cleanBool(raw.autoCook),
+        eat = cleanBool(raw.autoEat),
+        food = cleanList(raw.food, nil, 4),
+        foodStock = type(raw.foodStock) == "number" and math.clamp(math.floor(raw.foodStock), 0, 9999) or nil,
     }
 end
 
@@ -795,6 +1044,10 @@ function Save.signature()
         string.format("%.0f", Settings.reserve),
         tostring(Settings.gate),
         table.concat(Settings.wanted, "\n"),
+        tostring(Food.cook),
+        tostring(Food.eat),
+        table.concat(Settings.food, "\n"),
+        string.format("%.0f", Settings.foodStock),
     }, "|")
 end
 
@@ -822,6 +1075,10 @@ function Save.flush()
             reserve = Settings.reserve,
             gate = Settings.gate,
             mythics = Settings.wanted,
+            autoCook = Food.cook,
+            autoEat = Food.eat,
+            food = Settings.food,
+            foodStock = Settings.foodStock,
         })
     end)
     if okEncode and pcall(writefile, CONFIG.SaveFile, text) then
@@ -1266,6 +1523,9 @@ end
 if Saved and Saved.gate ~= nil then
     Settings.gate = Saved.gate
 end
+if Saved and Saved.foodStock then
+    Settings.foodStock = Saved.foodStock
+end
 local savedCounts
 if Saved and Saved.counts then
     savedCounts = {}
@@ -1325,6 +1585,26 @@ numberRow("Keep gems", Settings.reserve, function(value)
     Settings.reserve = value
 end)
 
+section("Food")
+local cookSwitch = switchRow("Auto cook", "Cooks the picked food")
+local eatSwitch = switchRow("Auto eat", "Keeps the picked food running")
+local foodStatus = makeLabel({
+    Parent = row(40),
+    Size = UDim2.fromScale(1, 1),
+    TextSize = 11,
+    TextColor3 = C.sub,
+    TextWrapped = true,
+    TextYAlignment = Enum.TextYAlignment.Top,
+    Text = "",
+})
+-- the buttons are added by the "meals" loop at the bottom, once the game's kitchen module is loaded
+local foodGroup = chipGroup("Food to keep active", {}, (Saved and Saved.food) or { "taiyaki" }, 2, function(list)
+    Settings.food = list
+end)
+numberRow("Keep in bag", Settings.foodStock, function(value)
+    Settings.foodStock = value
+end)
+
 section("Status")
 local uptimeValue = statRow("Uptime")
 local nudgeValue = statRow("Nudges")
@@ -1333,6 +1613,8 @@ local gemsValue = statRow("Gems")
 local summonedValue = statRow("Summoned")
 local featuredValue = statRow("Featured now")
 local nextValue = statRow("Featured next")
+local foodNowValue = statRow("Food now")
+local foodBagValue = statRow("Food bag")
 local saveValue = statRow("Settings")
 
 local function syncSwitches()
@@ -1341,6 +1623,8 @@ local function syncSwitches()
     autoSwitch.draw(Summon.auto)
     freeSwitch.draw(Summon.free)
     gateSwitch.draw(Settings.gate)
+    cookSwitch.draw(Food.cook)
+    eatSwitch.draw(Food.eat)
     tween(dot, { BackgroundColor3 = Afk.enabled and C.on or C.off })
 end
 
@@ -1380,6 +1664,37 @@ local function refresh()
     end
     setText(featuredValue, nowName or "-")
     setText(nextValue, Summon.featuredName(ReplicatedStorage:GetAttribute("FeaturedNext")) or "-")
+
+    -- food: what is running, what is in the bag. Kept in its own pcall so a problem here can never stop the
+    -- rest of the window from updating; the error is printed once to the console.
+    local okFood, foodError = pcall(function()
+        local foodId, foodMeal = Food.pick()
+        local foodData = Data.get()
+        if Game.Ramen and foodData then
+            local active, left = Food.active(foodData)
+            if active then
+                setText(foodNowValue, string.format("%s  ·  %s", tostring(active.name), Food.timeText(left)), C.on)
+            else
+                setText(foodNowValue, "None", C.sub)
+            end
+            if foodMeal then
+                setText(
+                    foodBagValue,
+                    string.format("x%d %s  ·  +%d cooked", Food.inBag(foodData, foodId), tostring(foodMeal.name), Food.cooked)
+                )
+            else
+                setText(foodBagValue, "-")
+            end
+        else
+            setText(foodNowValue, "-", C.sub)
+            setText(foodBagValue, "-")
+        end
+        setText(foodStatus, "Cook: " .. Food.lastCook .. "\nEat: " .. Food.lastEat)
+    end)
+    if not okFood and not Food.warned then
+        Food.warned = true
+        warn("[Anti AFK] the Food rows could not be updated: " .. tostring(foodError))
+    end
 
     if CONFIG.SaveSettings == false then
         setText(saveValue, "Off", C.sub)
@@ -1424,6 +1739,16 @@ end)
 
 connect(gateSwitch.hit.Activated, function()
     Settings.gate = not Settings.gate
+    syncSwitches()
+end)
+
+connect(cookSwitch.hit.Activated, function()
+    Food.setCook(not Food.cook)
+    syncSwitches()
+end)
+
+connect(eatSwitch.hit.Activated, function()
+    Food.setEat(not Food.eat)
     syncSwitches()
 end)
 
@@ -1504,6 +1829,8 @@ end)
 startLoop("init", function(isAlive)
     Game.Defs = requireGame("Shared.Defs")
     Game.defsReady = true
+    Game.Ramen = requireGame("Shared.Ramen")
+    Game.ramenReady = true
     Data.resolve(isAlive)
 end)
 
@@ -1532,6 +1859,20 @@ startLoop("banners", function(isAlive)
         end)
         sleep(10, isAlive)
     end
+end)
+
+-- one button per food the game's kitchen knows (Ramen.Meals): the list never changes, so this runs once
+startLoop("meals", function(isAlive)
+    local ramen = Game.waitRamen(isAlive)
+    pcall(function()
+        if ramen and type(ramen.Meals) == "table" then
+            for _, meal in ipairs(ramen.Meals) do
+                if type(meal) == "table" and type(meal.id) == "string" then
+                    foodGroup.add(meal.id, tostring(meal.name or meal.id))
+                end
+            end
+        end
+    end)
 end)
 
 -- one button per mythic in the game's featured pool (Defs.FeaturedPool.keys), marked NOW / NEXT
@@ -1580,8 +1921,14 @@ end
 if pick(Saved and Saved.auto, CONFIG.AutoSummonAutoStart) then
     Summon.setAuto(true)
 end
-syncSwitches()
-refresh()
+if pick(Saved and Saved.cook, CONFIG.CookAutoStart) then
+    Food.setCook(true)
+end
+if pick(Saved and Saved.eat, CONFIG.EatAutoStart) then
+    Food.setEat(true)
+end
+pcall(syncSwitches)
+pcall(refresh)
 
 -- from here on, any change to a switch or a pick is written to the file within ~2 seconds
 Save.arm()
