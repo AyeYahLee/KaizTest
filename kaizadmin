@@ -35,6 +35,17 @@
       - Auto eat eats the next one when the running one has less than CONFIG.EatBelow seconds left.
         Auto cook keeps "Keep in bag" foods of the picked kind in your bag, as far as your ingredients go.
 
+    DISCORD (your own webhook; each account posts with its own Roblox name)
+      - Gem report every "Report every (min)" minutes: gems earned / spent, raid clears, average clear time,
+        gems per clear and the estimated gems per hour / day (raids only). Earned = every increase of your gem count; clears =
+        increases of the game's own "raids won" counter (data.raidWins).
+      - Secret gear alert, sent at once: a piece handed out by a raid result (the game's "raidend" message, its
+        item / secret entries) whose rarity is CONFIG.GearMinRarity or higher (7 = SECRET, 8 = DIVINE).
+        Only raid results are looked at, so trades, the shop and other gear-bag changes never trigger it.
+      - Messages go out one at a time through the executor's request function, and wait when Discord says so.
+        The webhook URL is only accepted if it is a real Discord webhook address, it is never printed, and it is
+        saved in the settings file in your workspace folder.
+
     SAVED SETTINGS (needs writefile + readfile in your executor)
       - the switches, Wait for chosen mythic (and its picks), Banner, Summon tier, Pull size, Keep gems,
         Auto cook, Auto eat, the food pick and Keep in bag are written to CONFIG.SaveFile
@@ -83,6 +94,9 @@ local CONFIG = {
     EatAutoStart = false,                -- Auto eat on when the script starts (first run only)
     EatBelow = 30,                       -- eat the next food when the running one has less than this many seconds left
     DeepAfkScan = false,                 -- true = also search all of memory for other copies of the AFK check (heavy on phones)
+    WebhookUrl = "",                     -- optional: your Discord webhook URL (the window's Webhook box replaces it once used)
+    ReportMinutes = 60,                  -- gem report interval in minutes (first run only)
+    GearMinRarity = 7,                   -- secret gear alerts: 7 = SECRET and DIVINE, 8 = DIVINE only, 6 = LIMITED and up
 }
 
 --========================--
@@ -120,11 +134,15 @@ local function startLoop(name, body)
         -- orphan check: if the window was removed from outside (a newer copy of this script cleaning up, or the
         -- game), nobody can control this copy any more, so it shuts itself down instead of running unseen
         local window = App.gui
-        if window and not window.Parent then
-            if App.Unload then
-                task.defer(App.Unload)
+        if window then
+            -- reading Parent can throw on protected containers (gethui/CoreGui) in some executors
+            local ok, parent = pcall(function() return window.Parent end)
+            if ok and not parent then
+                if App.Unload then
+                    task.defer(App.Unload)
+                end
+                return false
             end
-            return false
         end
         return true
     end
@@ -999,6 +1017,541 @@ function Food.setEat(on)
 end
 
 --========================--
+-- Discord webhook        --
+--========================--
+-- Sends two kinds of messages to YOUR Discord webhook, each with this account's Roblox name:
+--   * a gem report every Hook.minutes minutes
+--   * an alert the moment a raid result hands you a secret (or better) gear piece
+-- Nothing is changed in the game: it only watches your own data (gems, raidWins, secretWins) and the raid result messages, and posts
+-- through the executor's request function. The webhook URL is never printed or shown again once saved.
+local RARITY_NAME = { [1] = "COMMON", [3] = "EPIC", [4] = "LEGENDARY", [5] = "MYTHIC", [6] = "LIMITED", [7] = "SECRET", [8] = "DIVINE" }
+local RARITY_COLOR = { [6] = 0xFFC82D, [7] = 0xC496FF, [8] = 0xF2F2F2 }
+
+local Hook = {
+    url = "",
+    minutes = math.clamp(tonumber(CONFIG.ReportMinutes) or 60, 1, 1440),
+    gemsOn = false,      -- gem reports
+    gearOn = false,      -- secret gear alerts
+    queue = {},          -- messages waiting to go out (at most 20)
+    state = "none",      -- none | ok | limited | rejected | failed
+    detail = "",
+    sentAt = nil,
+    sentCount = 0,
+    hung = 0,
+    hungAt = 0,
+    -- gem tracking for the current report period
+    lastGems = nil,
+    earned = 0,
+    spent = 0,
+    periodStart = os.clock(),
+    raidWins = nil,
+    secretWins = nil,
+    clears = 0,
+    firstClear = nil,
+    lastClear = nil,
+    secretClears = 0,
+    raidGems = 0,        -- gems paid by raid wins (exact, from the game's own raid result)
+    waveGems = 0,        -- gems paid by infinite-wave clears (exact)
+    battleConn = nil,    -- listener on Remotes.Battle while gem reports or gear alerts are on
+    -- gear alerts: ids already announced (a raid result is only announced once)
+    seenGear = {},
+    seenGearCount = 0,
+}
+
+local function field(name, value, inline)
+    return { name = name, value = value, inline = inline ~= false }
+end
+
+-- only real Discord webhook addresses are accepted
+function Hook.valid(url)
+    if type(url) ~= "string" or #url > 220 then
+        return false
+    end
+    for _, host in ipairs({ "discord.com", "discordapp.com", "ptb.discord.com", "canary.discord.com" }) do
+        local prefix = "https://" .. host .. "/api/webhooks/"
+        if string.sub(url, 1, #prefix) == prefix then
+            return string.match(string.sub(url, #prefix + 1), "^%d+/[%w_%-]+$") ~= nil
+        end
+    end
+    return false
+end
+
+if Hook.valid(CONFIG.WebhookUrl) then
+    Hook.url = CONFIG.WebhookUrl
+end
+
+-- what the Webhook box shows once a URL is saved (never the secret part)
+function Hook.maskText()
+    if not Hook.valid(Hook.url) then
+        return ""
+    end
+    local id = string.match(Hook.url, "/webhooks/(%d+)/") or ""
+    return "Saved  ·  id ..." .. string.sub(id, -4)
+end
+
+function Hook.duration(seconds)
+    seconds = math.max(0, math.floor(tonumber(seconds) or 0))
+    local hours = math.floor(seconds / 3600)
+    local minutes = math.floor(seconds % 3600 / 60)
+    if hours > 0 then
+        return string.format("%dh %02dm", hours, minutes)
+    elseif minutes > 0 then
+        return string.format("%dm %02ds", minutes, seconds % 60)
+    end
+    return seconds .. "s"
+end
+
+local function requestFunction()
+    if typeof(request) == "function" then
+        return request
+    elseif typeof(http_request) == "function" then
+        return http_request
+    elseif type(syn) == "table" and typeof(syn.request) == "function" then
+        return syn.request
+    end
+    return nil
+end
+
+-- one POST to the webhook. returns (statusCode, retryAfterSeconds, errorText)
+function Hook.post(payload)
+    local send = requestFunction()
+    if not send then
+        return nil, nil, "this executor has no request function"
+    end
+    if Hook.hung >= 3 then
+        if os.clock() - Hook.hungAt < 300 then
+            return nil, nil, "requests are hanging"
+        end
+        Hook.hung = 2
+    end
+    local okEncode, body = pcall(function()
+        return HttpService:JSONEncode(payload)
+    end)
+    if not okEncode then
+        return nil, nil, "could not build the message"
+    end
+    local finished, timedOut, ok, response = false, false, false, nil
+    local url = Hook.url
+    task.spawn(function()
+        ok, response = pcall(send, {
+            Url = url,
+            Method = "POST",
+            Headers = { ["Content-Type"] = "application/json" },
+            Body = body,
+        })
+        finished = true
+        if timedOut then
+            Hook.hung = math.max(0, Hook.hung - 1)
+        end
+    end)
+    local startedAt = os.clock()
+    while not finished and App.alive and os.clock() - startedAt < 20 do
+        task.wait(0.1)
+    end
+    if not finished then
+        timedOut = true
+        Hook.hung = Hook.hung + 1
+        Hook.hungAt = os.clock()
+        return nil, nil, "request timed out"
+    end
+    if not ok or type(response) ~= "table" then
+        return nil, nil, "request failed"
+    end
+    local status = tonumber(response.StatusCode)
+    local retry
+    if status == 429 then
+        retry = 2
+        pcall(function()
+            local headers = type(response.Headers) == "table" and response.Headers or {}
+            local value = headers["retry-after"] or headers["Retry-After"] or headers["x-ratelimit-reset-after"]
+            if value then
+                retry = tonumber(value) or retry
+            else
+                retry = tonumber(HttpService:JSONDecode(response.Body).retry_after) or retry
+            end
+        end)
+    end
+    return status, retry
+end
+
+function Hook.drop(entry)
+    for index, queued in ipairs(Hook.queue) do
+        if queued == entry then
+            table.remove(Hook.queue, index)
+            return
+        end
+    end
+end
+
+-- urgent messages (secret gear, test) go to the front of the line
+function Hook.enqueue(payload, urgent)
+    local entry = { payload = payload, tries = 0 }
+    if urgent then
+        table.insert(Hook.queue, 1, entry)
+    else
+        table.insert(Hook.queue, entry)
+    end
+    while #Hook.queue > 20 do
+        table.remove(Hook.queue)
+    end
+end
+
+-- one step of the sender. returns seconds to wait
+function Hook.sendStep()
+    local item = Hook.queue[1]
+    if not item then
+        return 1
+    end
+    if not Hook.valid(Hook.url) then
+        Hook.drop(item)
+        Hook.state, Hook.detail = "none", ""
+        return 1
+    end
+    local status, retry, err = Hook.post(item.payload)
+    if status and status >= 200 and status < 300 then
+        Hook.drop(item)
+        Hook.state, Hook.sentAt = "ok", os.time()
+        Hook.sentCount = Hook.sentCount + 1
+        return 1.2 -- stays well under Discord's limit of about 30 messages a minute per webhook
+    end
+    if status == 429 then
+        Hook.state, Hook.detail = "limited", ""
+        return math.clamp(retry or 2, 1, 60)
+    end
+    if status == 401 or status == 403 or status == 404 then
+        -- the webhook is wrong or was deleted: stop instead of trying again and again
+        Hook.queue = {}
+        Hook.state, Hook.detail = "rejected", tostring(status)
+        return 5
+    end
+    item.tries = item.tries + 1
+    Hook.state, Hook.detail = "failed", err or ("HTTP " .. tostring(status))
+    if item.tries >= 3 then
+        Hook.drop(item)
+        return 5
+    end
+    return 10 * item.tries
+end
+
+-- text for the Discord status line: (text, "ok" | "warn" | "sub")
+function Hook.statusText()
+    if not Hook.valid(Hook.url) then
+        return "No webhook set", "sub"
+    end
+    if Hook.state == "rejected" then
+        return "Rejected - check the URL", "warn"
+    elseif Hook.state == "limited" then
+        return "Discord rate limit, retrying", "warn"
+    elseif Hook.state == "failed" then
+        return "Send failed: " .. tostring(Hook.detail), "warn"
+    elseif Hook.state == "ok" and Hook.sentAt then
+        return string.format("Sent %d  ·  last %s", Hook.sentCount, os.date("%H:%M", Hook.sentAt)), "ok"
+    end
+    return "Ready", "sub"
+end
+
+-- the common frame of every message
+function Hook.base(title, color, fields)
+    return {
+        embeds = {
+            {
+                title = title,
+                color = color,
+                fields = fields,
+                author = {
+                    name = Player.Name,
+                    url = "https://www.roblox.com/users/" .. Player.UserId .. "/profile",
+                    icon_url = "https://www.roblox.com/headshot-thumbnail/image?userId=" .. Player.UserId .. "&width=150&height=150&format=png",
+                },
+                footer = { text = "Anti AFK + Summon" },
+                timestamp = DateTime.now():ToIsoDate(),
+            },
+        },
+    }
+end
+
+-- The game tells the client how a fight ended through Remotes.Battle:
+--   "raidend"  { result = "win", gems = <reward>, diff, boss, ... }     "cleared" { wave, gems, ore }
+-- The gems in those messages are the exact reward, so raid gems never have to be guessed from the balance
+-- (which also moves from salvaged gear, wave clears, gifts...). Only these two message kinds are looked at.
+function Hook.onBattle(kind, data)
+    if kind ~= "raidend" and kind ~= "cleared" then return end
+    if type(data) ~= "table" then return end
+    if kind == "cleared" then
+        if Hook.gemsOn then
+            Hook.waveGems = Hook.waveGems + (tonumber(data.gems) or 0)
+        end
+        return
+    end
+    if Hook.gemsOn and data.result == "win" then
+        local now = os.clock()
+        Hook.clears = Hook.clears + 1
+        Hook.raidGems = Hook.raidGems + (tonumber(data.gems) or 0)
+        Hook.firstClear = Hook.firstClear or now
+        Hook.lastClear = now
+    end
+    if Hook.gearOn then
+        Hook.raidGear(data)
+    end
+end
+
+-- the pieces a raid result hands out: "item" (the normal drop) and "secret" (the extra secret piece).
+-- Both are gear entries like the ones in your gear bag: { id, t = piece key, r = rarity, l = level, s = stats }.
+function Hook.raidGear(result)
+    local minRarity = tonumber(CONFIG.GearMinRarity) or 7
+    for _, key in ipairs({ "item", "secret" }) do
+        local piece = result[key]
+        if type(piece) == "table" and (tonumber(piece.r) or 0) >= minRarity and Hook.valid(Hook.url) then
+            local id = type(piece.id) == "string" and piece.id or nil
+            if not (id and Hook.seenGear[id]) then
+                if id then
+                    if Hook.seenGearCount >= 50 then
+                        Hook.seenGear, Hook.seenGearCount = {}, 0
+                    end
+                    Hook.seenGear[id] = true
+                    Hook.seenGearCount = Hook.seenGearCount + 1
+                end
+                local data = Data.get() or {}
+                local owned = 0
+                if type(data.gear) == "table" then
+                    for _, other in pairs(data.gear) do
+                        if type(other) == "table" and (tonumber(other.r) or 0) >= minRarity then
+                            owned = owned + 1
+                        end
+                    end
+                end
+                if not (id and type(data.gear) == "table" and data.gear[id]) then
+                    owned = owned + 1 -- the new piece may not be in the gear bag yet
+                end
+                Hook.enqueue(Hook.gearEmbed(id, piece, data, owned), true)
+            end
+        end
+    end
+end
+
+function Hook.attachBattle()
+    if Hook.battleConn then return end
+    local remote = Net.get("Battle")
+    if remote and remote:IsA("RemoteEvent") then
+        Hook.battleConn = connect(remote.OnClientEvent, Hook.onBattle)
+    end
+end
+
+function Hook.detachBattle()
+    local conn = Hook.battleConn
+    if not conn then return end
+    Hook.battleConn = nil
+    pcall(function() conn:Disconnect() end)
+    for index, item in ipairs(App.Connections) do
+        if item == conn then
+            table.remove(App.Connections, index)
+            break
+        end
+    end
+end
+
+-- the listener only exists while gem reports or gear alerts are on
+function Hook.syncBattle()
+    if Hook.gemsOn or Hook.gearOn then
+        pcall(Hook.attachBattle)
+    else
+        Hook.detachBattle()
+    end
+end
+
+-- the gem report for the period that just ended; then a new period starts
+function Hook.report()
+    local now = os.clock()
+    local seconds = math.max(1, now - Hook.periodStart)
+    local earned, spent, clears, secretClears = Hook.earned, Hook.spent, Hook.clears, Hook.secretClears
+    local avgClear
+    if clears >= 2 and Hook.firstClear and Hook.lastClear and Hook.lastClear > Hook.firstClear then
+        avgClear = (Hook.lastClear - Hook.firstClear) / (clears - 1) -- real time between the raid wins
+    end
+    local exact = Hook.battleConn ~= nil
+    local raidGems, waveGems = Hook.raidGems, Hook.waveGems
+    -- with the battle listener the per-clear gems are the real raid rewards; without it, fall back to all gems earned
+    local perClear = clears > 0 and ((exact and raidGems or earned) / clears) or nil
+    local estimate = perClear and avgClear and perClear * 3600 / avgClear or nil
+    local measured = earned / seconds * 3600
+    local data = Data.get()
+    local balance = data and tonumber(data.gems)
+
+    Hook.earned, Hook.spent, Hook.clears, Hook.secretClears = 0, 0, 0, 0
+    Hook.raidGems, Hook.waveGems = 0, 0
+    Hook.firstClear, Hook.lastClear = nil, nil
+    Hook.periodStart = now
+    if not Hook.valid(Hook.url) then
+        return
+    end
+
+    local fields = {
+        field("Period", Hook.duration(seconds)),
+        field("Gems earned", "+" .. formatNumber(earned)),
+        field("Gems spent", formatNumber(spent)),
+        field("Raid clears", tostring(clears)),
+        field("Raid gems", exact and ("+" .. formatNumber(raidGems)) or "-"),
+        field("Wave gems", exact and ("+" .. formatNumber(waveGems)) or "-"),
+        field("Avg clear time", avgClear and Hook.duration(avgClear) or "not enough clears yet"),
+        field("Gems per clear", perClear and formatNumber(perClear) or "-"),
+        field(exact and "Est. gems / hour (raids only)" or "Est. gems / hour (from clear times)", estimate and formatNumber(estimate) or "-", false),
+        field(exact and "Est. gems / day (raids only)" or "Est. gems / day (from clear times)", estimate and formatNumber(estimate * 24) or "-", false),
+        field("Measured gems / hour", formatNumber(measured)),
+        field("Balance", balance and formatNumber(balance) or "-"),
+    }
+    if secretClears > 0 then
+        table.insert(fields, field("Secret boss wins", tostring(secretClears)))
+    end
+    Hook.enqueue(Hook.base("💎 Gem report", 0x48D68C, fields), false)
+end
+
+local function statsText(equip, stats)
+    if type(stats) ~= "table" then
+        return "-"
+    end
+    local keys = {}
+    for key in pairs(stats) do
+        table.insert(keys, key)
+    end
+    table.sort(keys)
+    local parts = {}
+    for _, key in ipairs(keys) do
+        local info = equip and type(equip.Stats) == "table" and equip.Stats[key]
+        local value = tonumber(stats[key]) or 0
+        local name = type(info) == "table" and info.name or tostring(key)
+        if type(info) == "table" and info.flat then
+            table.insert(parts, string.format("%s %s", name, formatNumber(value)))
+        else
+            table.insert(parts, string.format("%s %.1f%%", name, value * 100))
+        end
+    end
+    return #parts > 0 and table.concat(parts, "  ·  ") or "-"
+end
+
+-- the message for one new secret (or better) piece
+function Hook.gearEmbed(id, item, data, owned)
+    local equip, raid = Game.Equip, Game.Raid
+    local def = equip and type(equip.Defs) == "table" and equip.Defs[item.t] or nil
+    local rarity = tonumber(item.r) or (type(def) == "table" and tonumber(def.r)) or 0
+    local name = type(def) == "table" and def.name or tostring(item.t or id)
+    local rarityName = RARITY_NAME[rarity] or ("RARITY " .. tostring(rarity))
+
+    -- where it comes from: the set the piece belongs to (RAID BOSS, SECRET BOSS ...) and, for raid pieces, the boss
+    local source = "-"
+    if type(def) == "table" and def.map and equip and type(equip.Maps) == "table" and type(equip.Maps[def.map]) == "table" then
+        source = tostring(equip.Maps[def.map].name or def.map)
+    end
+    if raid and type(raid.SecretPiece) == "table" then
+        for bossKey, piece in pairs(raid.SecretPiece) do
+            if piece == item.t then
+                local boss = type(raid.Bosses) == "table" and raid.Bosses[bossKey]
+                source = source .. "  ·  " .. tostring(type(boss) == "table" and boss.name or bossKey)
+                break
+            end
+        end
+    end
+
+    local fields = {
+        field("Gear", tostring(name), false),
+        field("Rarity", rarityName),
+        field("Source", source),
+        field("Level", "+" .. tostring(tonumber(item.l) or 0)),
+    }
+    if type(def) == "table" and def.pname then
+        table.insert(fields, field("Passive", tostring(def.pname)))
+    end
+    table.insert(fields, field("Rolled stats", statsText(equip, item.s), false))
+    table.insert(fields, field("Raid wins", formatNumber(tonumber(data.raidWins) or 0)))
+    table.insert(fields, field("Secret boss wins", formatNumber(tonumber(data.secretWins) or 0)))
+    table.insert(fields, field("Gems", formatNumber(tonumber(data.gems) or 0)))
+    table.insert(fields, field("Secret+ pieces owned", tostring(owned or 1)))
+    return Hook.base("🌟 " .. rarityName .. " GEAR DROP", RARITY_COLOR[rarity] or 0xC496FF, fields)
+end
+
+-- one look at your data. returns seconds to wait
+function Hook.trackStep()
+    if not (Hook.gemsOn or Hook.gearOn) then
+        return 3
+    end
+    if not Hook.battleConn then
+        pcall(Hook.attachBattle) -- the remote may not have been there yet when the switch was restored
+    end
+    if not Hook.gemsOn then
+        return Hook.battleConn and 5 or 2 -- gear alerts come from the raid results: nothing to poll
+    end
+    local data = Data.get()
+    if not data then
+        return 2
+    end
+    local now = os.clock()
+    if Hook.gemsOn then
+        local gems = tonumber(data.gems)
+        if gems then
+            if Hook.lastGems then
+                local delta = gems - Hook.lastGems
+                if delta > 0 then
+                    Hook.earned = Hook.earned + delta
+                elseif delta < 0 then
+                    Hook.spent = Hook.spent - delta
+                end
+            end
+            Hook.lastGems = gems
+        end
+        local wins = tonumber(data.raidWins)
+        if wins then
+            -- with the battle listener the clears are counted from the game's own raid results instead
+            if Hook.raidWins and wins > Hook.raidWins and not Hook.battleConn then
+                Hook.clears = Hook.clears + (wins - Hook.raidWins)
+                Hook.firstClear = Hook.firstClear or now
+                Hook.lastClear = now
+            end
+            Hook.raidWins = wins
+        end
+        local secretWins = tonumber(data.secretWins)
+        if secretWins then
+            if Hook.secretWins and secretWins > Hook.secretWins then
+                Hook.secretClears = Hook.secretClears + (secretWins - Hook.secretWins)
+            end
+            Hook.secretWins = secretWins
+        end
+        if now - Hook.periodStart >= Hook.minutes * 60 then
+            Hook.report()
+        end
+    end
+    return 1
+end
+
+function Hook.test()
+    if not Hook.valid(Hook.url) then
+        return false
+    end
+    local data = Data.get()
+    Hook.enqueue(Hook.base("✅ Test message", 0x5B8CFF, {
+        field("Status", "The webhook works"),
+        field("Gems", data and formatNumber(tonumber(data.gems) or 0) or "-"),
+    }), true)
+    return true
+end
+
+function Hook.setGems(on)
+    if Hook.gemsOn == on then return end
+    Hook.gemsOn = on
+    -- a clean period: the numbers only describe the time the reports were on
+    Hook.lastGems, Hook.raidWins, Hook.secretWins = nil, nil, nil
+    Hook.earned, Hook.spent, Hook.clears, Hook.secretClears = 0, 0, 0, 0
+    Hook.raidGems, Hook.waveGems = 0, 0
+    Hook.firstClear, Hook.lastClear = nil, nil
+    Hook.periodStart = os.clock()
+    Hook.syncBattle()
+end
+
+function Hook.setGear(on)
+    if Hook.gearOn == on then return end
+    Hook.gearOn = on
+    Hook.syncBattle()
+end
+
+--========================--
 -- Saved settings         --
 --========================--
 -- Keeps the switches and picks in a file in the executor's workspace folder.
@@ -1067,6 +1620,10 @@ function Save.load()
         eat = cleanBool(raw.autoEat),
         food = cleanList(raw.food, nil, 4),
         foodStock = type(raw.foodStock) == "number" and math.clamp(math.floor(raw.foodStock), 0, 9999) or nil,
+        hookGems = cleanBool(raw.hookGems),
+        hookGear = cleanBool(raw.hookGear),
+        hookUrl = type(raw.hookUrl) == "string" and raw.hookUrl or nil,
+        hookMinutes = type(raw.hookMinutes) == "number" and math.clamp(math.floor(raw.hookMinutes), 1, 1440) or nil,
     }
 end
 
@@ -1087,6 +1644,10 @@ function Save.signature()
         tostring(Food.eat),
         table.concat(Settings.food, "\n"),
         string.format("%.0f", Settings.foodStock),
+        tostring(Hook.gemsOn),
+        tostring(Hook.gearOn),
+        string.format("%.0f", Hook.minutes),
+        Hook.url,
     }, "|")
 end
 
@@ -1118,6 +1679,10 @@ function Save.flush()
             autoEat = Food.eat,
             food = Settings.food,
             foodStock = Settings.foodStock,
+            hookGems = Hook.gemsOn,
+            hookGear = Hook.gearOn,
+            hookUrl = Hook.url,
+            hookMinutes = Hook.minutes,
         })
     end)
     if okEncode and pcall(writefile, CONFIG.SaveFile, text) then
@@ -1572,6 +2137,7 @@ local function numberRow(title, initial, onCommit)
         box.Text = string.format("%.0f", value)
         onCommit(value)
     end)
+    return box
 end
 
 -- settings from the last session (nil on the first run, or when saving is off / unsupported).
@@ -1592,6 +2158,12 @@ if Saved and Saved.gate ~= nil then
 end
 if Saved and Saved.foodStock then
     Settings.foodStock = Saved.foodStock
+end
+if Saved and Saved.hookUrl and Hook.valid(Saved.hookUrl) then
+    Hook.url = Saved.hookUrl
+end
+if Saved and Saved.hookMinutes then
+    Hook.minutes = Saved.hookMinutes
 end
 local savedCounts
 if Saved and Saved.counts then
@@ -1672,6 +2244,90 @@ numberRow("Keep in bag", Settings.foodStock, function(value)
     Settings.foodStock = value
 end)
 
+section("Discord")
+local hookGemSwitch = switchRow("Gem reports", "Earnings every interval")
+local hookGearSwitch = switchRow("Secret gear alerts", "Sent the moment it drops")
+local reportBox
+reportBox = numberRow("Report every (min)", Hook.minutes, function(value)
+    Hook.minutes = math.max(1, math.min(1440, value))
+    if reportBox then
+        reportBox.Text = string.format("%.0f", Hook.minutes)
+    end
+end)
+
+local urlRow = row(36)
+makeLabel({
+    Parent = urlRow,
+    Size = UDim2.new(0, 74, 1, 0),
+    Font = Enum.Font.GothamBold,
+    TextSize = 14,
+    Text = "Webhook",
+})
+local urlBox = new("TextBox", {
+    Parent = urlRow,
+    AnchorPoint = Vector2.new(1, 0.5),
+    Position = UDim2.new(1, 0, 0.5, 0),
+    Size = UDim2.new(1, -80, 0, 32),
+    BackgroundColor3 = C.bar,
+    BorderSizePixel = 0,
+    Font = Enum.Font.GothamMedium,
+    TextSize = 12,
+    TextColor3 = C.text,
+    PlaceholderText = "paste webhook URL",
+    PlaceholderColor3 = C.sub,
+    ClearTextOnFocus = true,
+    TextTruncate = Enum.TextTruncate.AtEnd,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    Text = Hook.maskText(),
+})
+new("UICorner", { Parent = urlBox, CornerRadius = UDim.new(0, 8) })
+new("UIPadding", { Parent = urlBox, PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) })
+connect(urlBox.FocusLost, function()
+    local text = string.gsub(urlBox.Text, "^%s+", "")
+    text = string.gsub(text, "%s+$", "")
+    if text == "" then
+        urlBox.Text = Hook.maskText() -- nothing typed: keep what is saved
+    elseif string.lower(text) == "clear" then
+        Hook.url = ""
+        Hook.state, Hook.detail = "none", ""
+        urlBox.Text = ""
+    elseif Hook.valid(text) then
+        Hook.url = text
+        Hook.state, Hook.detail = "none", ""
+        urlBox.Text = Hook.maskText()
+    else
+        urlBox.Text = "Not a Discord webhook URL"
+        task.delay(2, function()
+            if (select(2, pcall(function() return urlBox.Parent end)) ~= nil) and not urlBox:IsFocused() and urlBox.Text == "Not a Discord webhook URL" then
+                urlBox.Text = Hook.maskText()
+            end
+        end)
+    end
+end)
+
+local testRow = row(36)
+local testButton = new("TextButton", {
+    Parent = testRow,
+    Size = UDim2.fromScale(1, 1),
+    BackgroundColor3 = C.bar,
+    BorderSizePixel = 0,
+    AutoButtonColor = false,
+    Font = Enum.Font.GothamBold,
+    TextSize = 13,
+    TextColor3 = C.text,
+    Text = "Send test message",
+})
+new("UICorner", { Parent = testButton, CornerRadius = UDim.new(0, 8) })
+connect(testButton.Activated, function()
+    testButton.Text = Hook.test() and "Test message queued" or "Set a webhook first"
+    task.delay(2, function()
+        local okP, par = pcall(function() return testButton.Parent end)
+        if not okP or par then
+            testButton.Text = "Send test message"
+        end
+    end)
+end)
+
 section("Status")
 local uptimeValue = statRow("Uptime")
 local nudgeValue = statRow("Nudges")
@@ -1682,6 +2338,7 @@ local featuredValue = statRow("Featured now")
 local nextValue = statRow("Featured next")
 local foodNowValue = statRow("Food now")
 local foodBagValue = statRow("Food bag")
+local hookValue = statRow("Discord")
 local saveValue = statRow("Settings")
 
 local function syncSwitches()
@@ -1692,6 +2349,8 @@ local function syncSwitches()
     gateSwitch.draw(Settings.gate)
     cookSwitch.draw(Food.cook)
     eatSwitch.draw(Food.eat)
+    hookGemSwitch.draw(Hook.gemsOn)
+    hookGearSwitch.draw(Hook.gearOn)
     tween(dot, { BackgroundColor3 = Afk.enabled and C.on or C.off })
 end
 
@@ -1763,6 +2422,11 @@ local function refresh()
         warn("[Anti AFK] the Food rows could not be updated: " .. tostring(foodError))
     end
 
+    pcall(function()
+        local text, kind = Hook.statusText()
+        setText(hookValue, text, kind == "ok" and C.on or (kind == "warn" and C.warn or C.sub))
+    end)
+
     if CONFIG.SaveSettings == false then
         setText(saveValue, "Off", C.sub)
     elseif not Save.supported then
@@ -1816,6 +2480,16 @@ end)
 
 connect(eatSwitch.hit.Activated, function()
     Food.setEat(not Food.eat)
+    syncSwitches()
+end)
+
+connect(hookGemSwitch.hit.Activated, function()
+    Hook.setGems(not Hook.gemsOn)
+    syncSwitches()
+end)
+
+connect(hookGearSwitch.hit.Activated, function()
+    Hook.setGear(not Hook.gearOn)
     syncSwitches()
 end)
 
@@ -1911,6 +2585,8 @@ startLoop("init", function(isAlive)
     Game.defsReady = true
     Game.Ramen = requireGame("Shared.Ramen")
     Game.ramenReady = true
+    Game.Equip = requireGame("Shared.Equip") -- gear names and sets (tables only, for the Discord messages)
+    Game.Raid = requireGame("Shared.Raid")   -- raid boss names
     Data.resolve(isAlive)
 end)
 
@@ -2010,6 +2686,27 @@ end
 if pick(Saved and Saved.eat, CONFIG.EatAutoStart) then
     Food.setEat(true)
 end
+if pick(Saved and Saved.hookGems, false) then
+    Hook.setGems(true)
+end
+if pick(Saved and Saved.hookGear, false) then
+    Hook.setGear(true)
+end
+
+-- Discord: one loop watches your data, one loop sends. Both are idle (one wake-up a second) when there is nothing to do.
+startLoop("hook-track", function(isAlive)
+    while isAlive() do
+        local ok, pause = pcall(Hook.trackStep)
+        sleep(ok and pause or 5, isAlive)
+    end
+end)
+
+startLoop("hook-send", function(isAlive)
+    while isAlive() do
+        local ok, pause = pcall(Hook.sendStep)
+        sleep(ok and pause or 10, isAlive)
+    end
+end)
 pcall(syncSwitches)
 pcall(refresh)
 
