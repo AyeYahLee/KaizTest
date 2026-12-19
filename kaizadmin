@@ -41,7 +41,9 @@
         increases of the game's own "raids won" counter (data.raidWins).
       - Secret gear alert, sent at once: a piece handed out by a raid result (the game's "raidend" message, its
         item / secret entries) whose rarity is CONFIG.GearMinRarity or higher (7 = SECRET, 8 = DIVINE).
-        Only raid results are looked at, so trades, the shop and other gear-bag changes never trigger it.
+        By default only raid results are looked at, so trades, the shop and other gear-bag changes never trigger it.
+        The optional "Gear bag check" switch also watches your gear bag (data.gear) for new pieces from ANY source
+        (infinite waves, story, bosses...), at the price of trades counting too. A piece is never announced twice.
       - Messages go out one at a time through the executor's request function, and wait when Discord says so.
         The webhook URL is only accepted if it is a real Discord webhook address, it is never printed, and it is
         saved in the settings file in your workspace folder.
@@ -62,6 +64,13 @@
       - no tables that grow: only counters and a few fixed-size settings
       - server calls have a timeout; at most 3 hung calls are ever tolerated
 
+    WINDOW
+      - four tabs: Main (anti AFK, FPS limit), Summon (auto + free summon, banner / mythic / tier / pull size),
+        Food (auto cook, auto eat) and Discord (reports, gear alerts, webhook). Each tab has its own status rows.
+      - a small green dot on a tab name means something in that tab is switched on
+      - pick lists (banner, mythics, tier, pull size, food) are one compact bar showing what is picked:
+        tap it to open the list and switch, tap again to close. One-at-a-time lists close after you pick.
+      - only the open tab is refreshed, so the hidden tabs cost nothing
     RightShift (PC) hides / shows the window. "-" minimizes, "x" unloads everything.
 ]]
 
@@ -1053,7 +1062,10 @@ local Hook = {
     raidGems = 0,        -- gems paid by raid wins (exact, from the game's own raid result)
     waveGems = 0,        -- gems paid by infinite-wave clears (exact)
     battleConn = nil,    -- listener on Remotes.Battle while gem reports or gear alerts are on
-    -- gear alerts: ids already announced (a raid result is only announced once)
+    bagOn = false,       -- also watch the gear bag (any source, trades included); only used while gearOn
+    gearReady = false,   -- the bag check's first look only sets its mark
+    gearMax = 0,         -- highest gear id number seen so far
+    -- gear alerts: ids already announced (a piece is only announced once, whichever check sees it first)
     seenGear = {},
     seenGearCount = 0,
 }
@@ -1295,6 +1307,18 @@ function Hook.onBattle(kind, data)
     end
 end
 
+-- true the first time a piece id is seen
+function Hook.firstSight(id)
+    if not id then return true end
+    if Hook.seenGear[id] then return false end
+    if Hook.seenGearCount >= 50 then
+        Hook.seenGear, Hook.seenGearCount = {}, 0
+    end
+    Hook.seenGear[id] = true
+    Hook.seenGearCount = Hook.seenGearCount + 1
+    return true
+end
+
 -- the pieces a raid result hands out: "item" (the normal drop) and "secret" (the extra secret piece).
 -- Both are gear entries like the ones in your gear bag: { id, t = piece key, r = rarity, l = level, s = stats }.
 function Hook.raidGear(result)
@@ -1303,14 +1327,7 @@ function Hook.raidGear(result)
         local piece = result[key]
         if type(piece) == "table" and (tonumber(piece.r) or 0) >= minRarity and Hook.valid(Hook.url) then
             local id = type(piece.id) == "string" and piece.id or nil
-            if not (id and Hook.seenGear[id]) then
-                if id then
-                    if Hook.seenGearCount >= 50 then
-                        Hook.seenGear, Hook.seenGearCount = {}, 0
-                    end
-                    Hook.seenGear[id] = true
-                    Hook.seenGearCount = Hook.seenGearCount + 1
-                end
+            if Hook.firstSight(id) then
                 local data = Data.get() or {}
                 local owned = 0
                 if type(data.gear) == "table" then
@@ -1468,6 +1485,48 @@ function Hook.gearEmbed(id, item, data, owned)
     return Hook.base("🌟 " .. rarityName .. " GEAR DROP", RARITY_COLOR[rarity] or 0xC496FF, fields)
 end
 
+-- optional bag check: looks for NEW gear pieces from any source. Gear ids are "g" plus a counter that only goes up,
+-- so remembering the highest number seen is enough: no list that grows. The first look only sets that mark
+-- (nothing is sent for old gear).
+function Hook.scanBag(data)
+    local gear = data.gear
+    if type(gear) ~= "table" then
+        return
+    end
+    local minRarity = tonumber(CONFIG.GearMinRarity) or 7
+    local top, owned, fresh = Hook.gearMax, 0, nil
+    for id, item in pairs(gear) do
+        if type(id) == "string" and type(item) == "table" then
+            local number = tonumber(string.match(id, "^g(%d+)$"))
+            local rarity = tonumber(item.r) or 0
+            if rarity >= minRarity then
+                owned = owned + 1
+            end
+            if number then
+                if Hook.gearReady and number > Hook.gearMax and rarity >= minRarity and (not fresh or #fresh < 5) then
+                    fresh = fresh or {}
+                    table.insert(fresh, { id = id, item = item })
+                end
+                if number > top then
+                    top = number
+                end
+            end
+        end
+    end
+    Hook.gearMax = top
+    if not Hook.gearReady then
+        Hook.gearReady = true
+        return
+    end
+    if fresh and Hook.valid(Hook.url) then
+        for _, entry in ipairs(fresh) do
+            if Hook.firstSight(entry.id) then -- a raid result may have announced it already
+                Hook.enqueue(Hook.gearEmbed(entry.id, entry.item, data, owned), true)
+            end
+        end
+    end
+end
+
 -- one look at your data. returns seconds to wait
 function Hook.trackStep()
     if not (Hook.gemsOn or Hook.gearOn) then
@@ -1476,7 +1535,8 @@ function Hook.trackStep()
     if not Hook.battleConn then
         pcall(Hook.attachBattle) -- the remote may not have been there yet when the switch was restored
     end
-    if not Hook.gemsOn then
+    local bagWatch = Hook.gearOn and Hook.bagOn
+    if not (Hook.gemsOn or bagWatch) then
         return Hook.battleConn and 5 or 2 -- gear alerts come from the raid results: nothing to poll
     end
     local data = Data.get()
@@ -1518,6 +1578,9 @@ function Hook.trackStep()
             Hook.report()
         end
     end
+    if bagWatch then
+        Hook.scanBag(data)
+    end
     return 1
 end
 
@@ -1548,7 +1611,14 @@ end
 function Hook.setGear(on)
     if Hook.gearOn == on then return end
     Hook.gearOn = on
+    Hook.gearReady = false -- the bag check's next look only sets the mark again
     Hook.syncBattle()
+end
+
+function Hook.setBag(on)
+    if Hook.bagOn == on then return end
+    Hook.bagOn = on
+    Hook.gearReady = false
 end
 
 --========================--
@@ -1622,6 +1692,7 @@ function Save.load()
         foodStock = type(raw.foodStock) == "number" and math.clamp(math.floor(raw.foodStock), 0, 9999) or nil,
         hookGems = cleanBool(raw.hookGems),
         hookGear = cleanBool(raw.hookGear),
+        hookBag = cleanBool(raw.hookBag),
         hookUrl = type(raw.hookUrl) == "string" and raw.hookUrl or nil,
         hookMinutes = type(raw.hookMinutes) == "number" and math.clamp(math.floor(raw.hookMinutes), 1, 1440) or nil,
     }
@@ -1646,6 +1717,7 @@ function Save.signature()
         string.format("%.0f", Settings.foodStock),
         tostring(Hook.gemsOn),
         tostring(Hook.gearOn),
+        tostring(Hook.bagOn),
         string.format("%.0f", Hook.minutes),
         Hook.url,
     }, "|")
@@ -1681,6 +1753,7 @@ function Save.flush()
             foodStock = Settings.foodStock,
             hookGems = Hook.gemsOn,
             hookGear = Hook.gearOn,
+            hookBag = Hook.bagOn,
             hookUrl = Hook.url,
             hookMinutes = Hook.minutes,
         })
@@ -1803,8 +1876,10 @@ App.gui = gui
 local camera = workspace.CurrentCamera
 local viewport = camera and camera.ViewportSize or Vector2.new(800, 600)
 local WIDTH = math.max(240, math.min(300, viewport.X - 20))
-local HEIGHT = math.max(180, math.min(430, viewport.Y - 70))
+local HEIGHT = math.max(180, math.min(460, viewport.Y - 70))
 local BAR_H = 36
+local TAB_H = 32
+local TAB_NAMES = { "Main", "Summon", "Food", "Discord" }
 
 local main = new("Frame", {
     Parent = gui,
@@ -1864,37 +1939,128 @@ end
 local minimizeButton = barButton(-80, "-")
 local closeButton = barButton(-40, "×")
 
--- scrolling body
-local content = new("ScrollingFrame", {
+-- everything under the title bar (minimizing hides this): the tab strip and one page per tab
+local body = new("Frame", {
     Parent = main,
     Position = UDim2.fromOffset(0, BAR_H),
     Size = UDim2.new(1, 0, 1, -BAR_H),
     BackgroundTransparency = 1,
     BorderSizePixel = 0,
-    ScrollBarThickness = 3,
-    ScrollBarImageColor3 = C.stroke,
-    CanvasSize = UDim2.new(),
-    AutomaticCanvasSize = Enum.AutomaticSize.Y,
-    ScrollingDirection = Enum.ScrollingDirection.Y,
-    ElasticBehavior = Enum.ElasticBehavior.Never,
-})
-new("UIListLayout", { Parent = content, Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder })
-new("UIPadding", {
-    Parent = content,
-    PaddingLeft = UDim.new(0, 14),
-    PaddingRight = UDim.new(0, 14),
-    PaddingTop = UDim.new(0, 10),
-    PaddingBottom = UDim.new(0, 12),
 })
 
-local order = 0
+local tabBar = new("Frame", {
+    Parent = body,
+    Size = UDim2.new(1, 0, 0, TAB_H),
+    BackgroundTransparency = 1,
+    BorderSizePixel = 0,
+})
+new("Frame", { -- divider under the tab names
+    Parent = tabBar,
+    Position = UDim2.new(0, 0, 1, -1),
+    Size = UDim2.new(1, 0, 0, 1),
+    BackgroundColor3 = C.stroke,
+    BorderSizePixel = 0,
+})
+local tabLine = new("Frame", { -- the green line under the open tab
+    Parent = tabBar,
+    Position = UDim2.new(0, 8, 1, -3),
+    Size = UDim2.new(1 / #TAB_NAMES, -16, 0, 2),
+    BackgroundColor3 = C.on,
+    BorderSizePixel = 0,
+    ZIndex = 2,
+})
+new("UICorner", { Parent = tabLine, CornerRadius = UDim.new(1, 0) })
+
+-- Tabs.list[i] = { button, mark, page = { frame, order } }. Only the open page is visible.
+local Tabs = { list = {}, active = 0, onSelect = nil }
+
+function Tabs.select(index)
+    if Tabs.active == index or not Tabs.list[index] then return end
+    Tabs.active = index
+    for i, tab in ipairs(Tabs.list) do
+        local open = i == index
+        tab.page.frame.Visible = open
+        tab.button.TextColor3 = open and C.text or C.sub
+    end
+    tween(tabLine, { Position = UDim2.new((index - 1) / #TAB_NAMES, 8, 1, -3) }, 0.18)
+    if Tabs.onSelect then
+        Tabs.onSelect()
+    end
+end
+
+-- the small green dot on a tab name: something in that tab is switched on
+function Tabs.mark(index, on)
+    local tab = Tabs.list[index]
+    local visible = on and true or false
+    if tab and tab.mark.Visible ~= visible then
+        tab.mark.Visible = visible
+    end
+end
+
+local cur -- the page that row() adds to (set with usePage)
+
+for index, name in ipairs(TAB_NAMES) do
+    local button = new("TextButton", {
+        Parent = tabBar,
+        Position = UDim2.fromScale((index - 1) / #TAB_NAMES, 0),
+        Size = UDim2.new(1 / #TAB_NAMES, 0, 1, -1),
+        BackgroundTransparency = 1,
+        AutoButtonColor = false,
+        Font = Enum.Font.GothamBold,
+        TextSize = 12,
+        TextColor3 = C.sub,
+        Text = name,
+    })
+    local mark = new("Frame", {
+        Parent = button,
+        Position = UDim2.new(1, -9, 0, 5),
+        Size = UDim2.fromOffset(5, 5),
+        BackgroundColor3 = C.on,
+        BorderSizePixel = 0,
+        Visible = false,
+    })
+    new("UICorner", { Parent = mark, CornerRadius = UDim.new(1, 0) })
+
+    local frame = new("ScrollingFrame", {
+        Parent = body,
+        Position = UDim2.fromOffset(0, TAB_H),
+        Size = UDim2.new(1, 0, 1, -TAB_H),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        ScrollBarThickness = 3,
+        ScrollBarImageColor3 = C.stroke,
+        CanvasSize = UDim2.new(),
+        AutomaticCanvasSize = Enum.AutomaticSize.Y,
+        ScrollingDirection = Enum.ScrollingDirection.Y,
+        ElasticBehavior = Enum.ElasticBehavior.Never,
+        Visible = false,
+    })
+    new("UIListLayout", { Parent = frame, Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder })
+    new("UIPadding", {
+        Parent = frame,
+        PaddingLeft = UDim.new(0, 14),
+        PaddingRight = UDim.new(0, 14),
+        PaddingTop = UDim.new(0, 10),
+        PaddingBottom = UDim.new(0, 12),
+    })
+
+    Tabs.list[index] = { button = button, mark = mark, page = { frame = frame, order = 0 } }
+    connect(button.Activated, function()
+        Tabs.select(index)
+    end)
+end
+
+local function usePage(index)
+    cur = Tabs.list[index].page
+end
+
 local function row(height)
-    order = order + 1
+    cur.order = cur.order + 1
     return new("Frame", {
-        Parent = content,
+        Parent = cur.frame,
         BackgroundTransparency = 1,
         Size = UDim2.new(1, 0, 0, height),
-        LayoutOrder = order,
+        LayoutOrder = cur.order,
     })
 end
 
@@ -1981,22 +2147,67 @@ local function statRow(name)
     })
 end
 
--- tap chips. Default: one at a time (tapping another one unpicks the old one).
--- Pass multi = true to allow several picked at once (at least one always stays picked).
+-- Pick lists (banner, mythics, tier, pull size, food). Each one is a single compact bar that shows what is
+-- picked right now. Tap the bar to open the list and switch, tap it again to close it.
+-- Default: one at a time, and picking one closes the list again.
+-- Pass multi = true to allow several picked at once (the list stays open while you pick, and at least one
+-- always stays picked).
 local function chipGroup(title, options, defaults, columns, onChange, multi)
-    local frame = row(40)
-    makeLabel({
+    local HEADER_H = 34
+    local frame = row(HEADER_H)
+
+    local header = new("TextButton", {
         Parent = frame,
-        Size = UDim2.new(1, 0, 0, 16),
+        Size = UDim2.new(1, 0, 0, HEADER_H),
+        BackgroundColor3 = C.bar,
+        BorderSizePixel = 0,
+        AutoButtonColor = false,
+        Text = "",
+    })
+    new("UICorner", { Parent = header, CornerRadius = UDim.new(0, 8) })
+
+    -- the title only takes the room it needs, so the picked name gets the rest of the bar
+    local titleWidth = math.min(math.floor(#title * 6.6) + 6, math.floor((WIDTH - 28) * 0.5))
+    makeLabel({
+        Parent = header,
+        Position = UDim2.fromOffset(10, 0),
+        Size = UDim2.new(0, titleWidth, 1, 0),
         Font = Enum.Font.GothamBold,
+        TextSize = 12,
         TextColor3 = C.sub,
+        TextTruncate = Enum.TextTruncate.AtEnd,
         Text = title,
     })
+    local valueLabel = makeLabel({
+        Parent = header,
+        Position = UDim2.fromOffset(10 + titleWidth, 0),
+        Size = UDim2.new(1, -(10 + titleWidth + 30), 1, 0),
+        Font = Enum.Font.GothamMedium,
+        TextSize = 12,
+        TextXAlignment = Enum.TextXAlignment.Right,
+        TextTruncate = Enum.TextTruncate.AtEnd,
+        Text = "",
+    })
+    -- a ">" turned on its side: points down when closed, up when open
+    local chevron = makeLabel({
+        Parent = header,
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = UDim2.new(1, -15, 0.5, 0),
+        Size = UDim2.fromOffset(14, 14),
+        Font = Enum.Font.GothamBold,
+        TextSize = 14,
+        TextColor3 = C.sub,
+        TextXAlignment = Enum.TextXAlignment.Center,
+        Text = ">",
+        Rotation = 90,
+    })
+
     local grid = new("Frame", {
         Parent = frame,
         BackgroundTransparency = 1,
-        Position = UDim2.fromOffset(0, 20),
-        Size = UDim2.new(1, 0, 1, -20),
+        Position = UDim2.fromOffset(0, HEADER_H + 6),
+        Size = UDim2.new(1, 0, 0, 32),
+        Visible = false,
     })
     new("UIGridLayout", {
         Parent = grid,
@@ -2005,10 +2216,37 @@ local function chipGroup(title, options, defaults, columns, onChange, multi)
         SortOrder = Enum.SortOrder.LayoutOrder,
     })
 
-    local group = { options = {}, selected = {}, buttons = {} }
+    local group = { options = {}, selected = {}, buttons = {}, open = false }
     for _, name in ipairs(defaults) do
         group.selected[name] = true
         if not multi then break end
+    end
+
+    -- what the bar shows: the picked name, "Name +2" when several are picked, "None picked" when empty
+    local function updateSummary()
+        local names, hidden = {}, {}
+        for _, option in ipairs(group.options) do
+            if group.selected[option] then
+                table.insert(names, group.buttons[option].Text)
+            end
+        end
+        -- a pick restored from the save file whose button does not exist (yet) still counts
+        for option in pairs(group.selected) do
+            if not group.buttons[option] then
+                table.insert(hidden, tostring(option))
+            end
+        end
+        table.sort(hidden)
+        for _, option in ipairs(hidden) do
+            table.insert(names, option)
+        end
+        if #names == 0 then
+            setText(valueLabel, "None picked", C.sub)
+        elseif #names == 1 then
+            setText(valueLabel, names[1], C.text)
+        else
+            setText(valueLabel, string.format("%s  +%d", names[1], #names - 1), C.text)
+        end
     end
 
     local function restyle()
@@ -2017,6 +2255,7 @@ local function chipGroup(title, options, defaults, columns, onChange, multi)
             button.BackgroundColor3 = on and C.on or C.bar
             button.TextColor3 = on and C.dark or C.sub
         end
+        updateSummary()
     end
 
     local function emit()
@@ -2036,7 +2275,7 @@ local function chipGroup(title, options, defaults, columns, onChange, multi)
         onChange(list)
     end
 
-    -- the group is as tall as its visible buttons
+    -- closed: just the bar. open: the bar, then the list as tall as its visible buttons
     local function resize()
         local shown = 0
         for _, button in pairs(group.buttons) do
@@ -2044,8 +2283,23 @@ local function chipGroup(title, options, defaults, columns, onChange, multi)
                 shown = shown + 1
             end
         end
-        frame.Size = UDim2.new(1, 0, 0, 20 + math.max(1, math.ceil(shown / columns)) * 38 - 6)
+        local listHeight = math.max(1, math.ceil(shown / columns)) * 38 - 6
+        grid.Size = UDim2.new(1, 0, 0, listHeight)
+        frame.Size = UDim2.new(1, 0, 0, group.open and (HEADER_H + 6 + listHeight) or HEADER_H)
     end
+
+    function group.setOpen(open)
+        open = open and true or false
+        if group.open == open then return end
+        group.open = open
+        grid.Visible = open
+        header.BackgroundColor3 = open and C.stroke or C.bar
+        tween(chevron, { Rotation = open and -90 or 90 })
+        resize()
+    end
+    connect(header.Activated, function()
+        group.setOpen(not group.open)
+    end)
 
     -- option is the value, label is the text on the button (defaults to the option)
     function group.add(option, label)
@@ -2053,6 +2307,7 @@ local function chipGroup(title, options, defaults, columns, onChange, multi)
         if existing then
             if label and existing.Text ~= label then
                 existing.Text = label
+                updateSummary()
             end
             return
         end
@@ -2073,8 +2328,13 @@ local function chipGroup(title, options, defaults, columns, onChange, multi)
         group.buttons[option] = button
         connect(button.Activated, function()
             if not multi then
-                if group.selected[option] then return end -- already the picked one
-                group.selected = { [option] = true }      -- unpicks the old one
+                if not group.selected[option] then
+                    group.selected = { [option] = true } -- unpicks the old one
+                    restyle()
+                    emit()
+                end
+                group.setOpen(false) -- picked (or tapped the picked one again): close the list
+                return
             elseif group.selected[option] then
                 local picked = 0
                 for _ in pairs(group.selected) do
@@ -2103,6 +2363,8 @@ local function chipGroup(title, options, defaults, columns, onChange, multi)
     for _, option in ipairs(options) do
         group.add(option)
     end
+    resize()
+    updateSummary()
     emit()
     return group
 end
@@ -2173,7 +2435,12 @@ if Saved and Saved.counts then
     end
 end
 
--- build the window
+--------------------------------------------------------------------------------------------------
+-- build the pages: Main | Summon | Food | Discord
+--------------------------------------------------------------------------------------------------
+
+-- Main: anti AFK, FPS limit and the general status
+usePage(1)
 section("Protection")
 local afkSwitch = switchRow("Anti AFK", "Idle kick + AFK rejoin block")
 local fpsSwitch = switchRow(
@@ -2185,6 +2452,14 @@ if not Fps.supported then
     fpsSwitch.hit.Active = false
 end
 
+section("Status")
+local uptimeValue = statRow("Uptime")
+local nudgeValue = statRow("Nudges")
+local rejoinValue = statRow("Rejoin block")
+local saveValue = statRow("Settings")
+
+-- Summon: auto summon, free daily summon, banner / mythic / tier / pull size picks
+usePage(2)
 section("Auto Summon")
 local autoSwitch = switchRow("Auto Summon", "Spends gems above Keep gems")
 local summonStatus = makeLabel({
@@ -2198,6 +2473,7 @@ local summonStatus = makeLabel({
 })
 local freeSwitch = switchRow("Free daily summon", "Claims the free 10 pull")
 
+section("Options")
 local bannerGroup = chipGroup(
     "Banner", { "Standard", "Featured (Live)" }, (Saved and Saved.banners) or { "Standard" }, 1,
     function(list)
@@ -2224,7 +2500,15 @@ numberRow("Keep gems", Settings.reserve, function(value)
     Settings.reserve = value
 end)
 
-section("Food")
+section("Status")
+local gemsValue = statRow("Gems")
+local summonedValue = statRow("Summoned")
+local featuredValue = statRow("Featured now")
+local nextValue = statRow("Featured next")
+
+-- Food: auto cook, auto eat
+usePage(3)
+section("Auto Food")
 local cookSwitch = switchRow("Auto cook", "Cooks the picked food")
 local eatSwitch = switchRow("Auto eat", "Keeps the picked food running")
 local foodStatus = makeLabel({
@@ -2236,6 +2520,8 @@ local foodStatus = makeLabel({
     TextYAlignment = Enum.TextYAlignment.Top,
     Text = "",
 })
+
+section("Options")
 -- the buttons are added by the "meals" loop at the bottom, once the game's kitchen module is loaded
 local foodGroup = chipGroup("Food to keep active", {}, (Saved and Saved.food) or { "taiyaki" }, 2, function(list)
     Settings.food = list
@@ -2244,9 +2530,18 @@ numberRow("Keep in bag", Settings.foodStock, function(value)
     Settings.foodStock = value
 end)
 
-section("Discord")
+section("Status")
+local foodNowValue = statRow("Food now")
+local foodBagValue = statRow("Food bag")
+
+-- Discord: reports, secret gear alerts, webhook
+usePage(4)
+section("Alerts")
 local hookGemSwitch = switchRow("Gem reports", "Earnings every interval")
 local hookGearSwitch = switchRow("Secret gear alerts", "Sent the moment it drops")
+local hookBagSwitch = switchRow("Gear bag check", "Any source, trades count too")
+
+section("Setup")
 local reportBox
 reportBox = numberRow("Report every (min)", Hook.minutes, function(value)
     Hook.minutes = math.max(1, math.min(1440, value))
@@ -2329,17 +2624,7 @@ connect(testButton.Activated, function()
 end)
 
 section("Status")
-local uptimeValue = statRow("Uptime")
-local nudgeValue = statRow("Nudges")
-local rejoinValue = statRow("Rejoin block")
-local gemsValue = statRow("Gems")
-local summonedValue = statRow("Summoned")
-local featuredValue = statRow("Featured now")
-local nextValue = statRow("Featured next")
-local foodNowValue = statRow("Food now")
-local foodBagValue = statRow("Food bag")
 local hookValue = statRow("Discord")
-local saveValue = statRow("Settings")
 
 local function syncSwitches()
     afkSwitch.draw(Afk.enabled)
@@ -2351,10 +2636,17 @@ local function syncSwitches()
     eatSwitch.draw(Food.eat)
     hookGemSwitch.draw(Hook.gemsOn)
     hookGearSwitch.draw(Hook.gearOn)
+    hookBagSwitch.draw(Hook.bagOn)
     tween(dot, { BackgroundColor3 = Afk.enabled and C.on or C.off })
+    -- the dots on the tab names: is anything switched on in that tab?
+    Tabs.mark(1, Afk.enabled or Fps.enabled)
+    Tabs.mark(2, Summon.auto or Summon.free)
+    Tabs.mark(3, Food.cook or Food.eat)
+    Tabs.mark(4, Hook.gemsOn or Hook.gearOn or Hook.bagOn)
 end
 
-local function refresh()
+-- Only the open tab is updated (the others are not on screen), one small function per tab.
+local function refreshMain()
     setText(uptimeValue, formatTime(os.clock() - App.startedAt))
 
     if Afk.nudges == 0 then
@@ -2373,6 +2665,22 @@ local function refresh()
         setText(rejoinValue, "No hook found", C.warn)
     end
 
+    if CONFIG.SaveSettings == false then
+        setText(saveValue, "Off", C.sub)
+    elseif not Save.supported then
+        setText(saveValue, "Executor can't save", C.warn)
+    elseif Save.state == "failed" then
+        setText(saveValue, "Save failed", C.warn)
+    elseif Save.state == "saved" then
+        setText(saveValue, "Saved", C.on)
+    elseif Save.state == "loaded" then
+        setText(saveValue, "Loaded from file", C.on)
+    else
+        setText(saveValue, "No file yet", C.sub)
+    end
+end
+
+local function refreshSummon()
     local data = Data.get()
     setText(gemsValue, data and formatNumber(data.gems) or "-")
 
@@ -2391,6 +2699,10 @@ local function refresh()
     setText(featuredValue, nowName or "-")
     setText(nextValue, Summon.featuredName(ReplicatedStorage:GetAttribute("FeaturedNext")) or "-")
 
+    setText(summonStatus, Summon.last)
+end
+
+local function refreshFood()
     -- food: what is running, what is in the bag. Kept in its own pcall so a problem here can never stop the
     -- rest of the window from updating; the error is printed once to the console.
     local okFood, foodError = pcall(function()
@@ -2421,28 +2733,29 @@ local function refresh()
         Food.warned = true
         warn("[Anti AFK] the Food rows could not be updated: " .. tostring(foodError))
     end
+end
 
+local function refreshDiscord()
     pcall(function()
         local text, kind = Hook.statusText()
         setText(hookValue, text, kind == "ok" and C.on or (kind == "warn" and C.warn or C.sub))
     end)
-
-    if CONFIG.SaveSettings == false then
-        setText(saveValue, "Off", C.sub)
-    elseif not Save.supported then
-        setText(saveValue, "Executor can't save", C.warn)
-    elseif Save.state == "failed" then
-        setText(saveValue, "Save failed", C.warn)
-    elseif Save.state == "saved" then
-        setText(saveValue, "Saved", C.on)
-    elseif Save.state == "loaded" then
-        setText(saveValue, "Loaded from file", C.on)
-    else
-        setText(saveValue, "No file yet", C.sub)
-    end
-
-    setText(summonStatus, Summon.last)
 end
+
+local refreshers = { refreshMain, refreshSummon, refreshFood, refreshDiscord }
+
+local function refresh()
+    local update = refreshers[Tabs.active]
+    if update then
+        update()
+    end
+end
+
+-- switching tabs shows fresh numbers right away instead of up to a second later
+Tabs.onSelect = function()
+    pcall(refresh)
+end
+Tabs.select(1)
 
 -- toggles
 connect(afkSwitch.hit.Activated, function()
@@ -2493,16 +2806,21 @@ connect(hookGearSwitch.hit.Activated, function()
     syncSwitches()
 end)
 
+connect(hookBagSwitch.hit.Activated, function()
+    Hook.setBag(not Hook.bagOn)
+    syncSwitches()
+end)
+
 -- minimize
 local minimized = false
 connect(minimizeButton.Activated, function()
     minimized = not minimized
     minimizeButton.Text = minimized and "+" or "-"
-    if not minimized then content.Visible = true end
+    if not minimized then body.Visible = true end
     tween(main, { Size = UDim2.fromOffset(WIDTH, minimized and BAR_H or HEIGHT) }, 0.18)
     if minimized then
         task.delay(0.18, function()
-            if minimized then content.Visible = false end
+            if minimized then body.Visible = false end
         end)
     end
 end)
@@ -2688,6 +3006,9 @@ if pick(Saved and Saved.eat, CONFIG.EatAutoStart) then
 end
 if pick(Saved and Saved.hookGems, false) then
     Hook.setGems(true)
+end
+if pick(Saved and Saved.hookBag, false) then
+    Hook.setBag(true)
 end
 if pick(Saved and Saved.hookGear, false) then
     Hook.setGear(true)
