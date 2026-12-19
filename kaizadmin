@@ -71,7 +71,10 @@
       - pick lists (banner, mythics, tier, pull size, food) are one compact bar showing what is picked:
         tap it to open the list and switch, tap again to close. One-at-a-time lists close after you pick.
       - only the open tab is refreshed, so the hidden tabs cost nothing
-    RightShift (PC) hides / shows the window. "-" minimizes, "x" unloads everything.
+      - "-" turns the window into a small floating circle (AFK). Tap the circle to open the window again,
+        drag it to move it. A green dot on the circle means Anti AFK is on. Nothing is refreshed while it is a circle.
+      - "x" needs two taps: the first turns it red for 2 seconds, the second unloads everything
+    RightShift (PC) hides / shows the window (or the circle, if the window is minimized).
 ]]
 
 if not game:IsLoaded() then game.Loaded:Wait() end
@@ -1880,6 +1883,7 @@ local HEIGHT = math.max(180, math.min(460, viewport.Y - 70))
 local BAR_H = 36
 local TAB_H = 32
 local TAB_NAMES = { "Main", "Summon", "Food", "Discord" }
+local BUBBLE_SIZE = 44 -- the floating circle shown while the window is minimized
 
 local main = new("Frame", {
     Parent = gui,
@@ -1938,6 +1942,36 @@ end
 
 local minimizeButton = barButton(-80, "-")
 local closeButton = barButton(-40, "×")
+new("UICorner", { Parent = closeButton, CornerRadius = UDim.new(0, 8) }) -- only visible while the x is armed
+
+-- the floating circle: what "-" turns the window into. Hidden until you minimize.
+local bubble = new("TextButton", {
+    Parent = gui,
+    Visible = false,
+    Position = UDim2.fromOffset(10, 10),
+    Size = UDim2.fromOffset(BUBBLE_SIZE, BUBBLE_SIZE),
+    BackgroundColor3 = C.bar,
+    BorderSizePixel = 0,
+    AutoButtonColor = false,
+    Font = Enum.Font.GothamBold,
+    TextSize = 12,
+    TextColor3 = C.text,
+    Text = "AFK",
+    ZIndex = 10,
+})
+new("UICorner", { Parent = bubble, CornerRadius = UDim.new(1, 0) })
+new("UIStroke", { Parent = bubble, Color = C.stroke, Thickness = 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border })
+local bubbleDot = new("Frame", { -- green while Anti AFK is on
+    Parent = bubble,
+    AnchorPoint = Vector2.new(1, 0),
+    Position = UDim2.new(1, -1, 0, 1),
+    Size = UDim2.fromOffset(11, 11),
+    BackgroundColor3 = C.off,
+    BorderSizePixel = 0,
+    ZIndex = 11,
+})
+new("UICorner", { Parent = bubbleDot, CornerRadius = UDim.new(1, 0) })
+new("UIStroke", { Parent = bubbleDot, Color = C.bg, Thickness = 2, ApplyStrokeMode = Enum.ApplyStrokeMode.Border })
 
 -- everything under the title bar (minimizing hides this): the tab strip and one page per tab
 local body = new("Frame", {
@@ -2638,6 +2672,7 @@ local function syncSwitches()
     hookGearSwitch.draw(Hook.gearOn)
     hookBagSwitch.draw(Hook.bagOn)
     tween(dot, { BackgroundColor3 = Afk.enabled and C.on or C.off })
+    bubbleDot.BackgroundColor3 = Afk.enabled and C.on or C.off
     -- the dots on the tab names: is anything switched on in that tab?
     Tabs.mark(1, Afk.enabled or Fps.enabled)
     Tabs.mark(2, Summon.auto or Summon.free)
@@ -2811,18 +2846,65 @@ connect(hookBagSwitch.hit.Activated, function()
     syncSwitches()
 end)
 
--- minimize
-local minimized = false
-connect(minimizeButton.Activated, function()
-    minimized = not minimized
-    minimizeButton.Text = minimized and "+" or "-"
-    if not minimized then body.Visible = true end
-    tween(main, { Size = UDim2.fromOffset(WIDTH, minimized and BAR_H or HEIGHT) }, 0.18)
-    if minimized then
-        task.delay(0.18, function()
-            if minimized then body.Visible = false end
-        end)
+-- minimize: the window turns into the small floating circle (tap it to open the window again, drag it to move it).
+-- While it is a circle the window is hidden, so the refresh loop does no work at all.
+local minimized = false -- window shrunk to the circle
+local hidden = false    -- RightShift: everything hidden (window or circle)
+
+-- the room the circle / window can move in (the size of the screen gui; falls back to the start size)
+local function screenSize()
+    local ok, size = pcall(function() return gui.AbsoluteSize end)
+    if ok and size and size.X > 0 and size.Y > 0 then
+        return size
     end
+    return viewport
+end
+
+local function bubbleBounds(x, y)
+    local screen = screenSize()
+    return math.clamp(x, 0, math.max(0, screen.X - BUBBLE_SIZE)), math.clamp(y, 0, math.max(0, screen.Y - BUBBLE_SIZE))
+end
+
+local function windowBounds(x, y)
+    local screen = screenSize()
+    return math.clamp(x, 0, math.max(0, screen.X - WIDTH)), math.clamp(y, 0, math.max(0, screen.Y - HEIGHT))
+end
+
+local function applyVisibility()
+    main.Visible = not hidden and not minimized
+    bubble.Visible = not hidden and minimized
+end
+
+local function setMinimized(on)
+    if minimized == on then return end
+    minimized = on
+    if on then
+        -- the circle appears where the window's top-left corner was
+        local x, y = bubbleBounds(main.Position.X.Offset, main.Position.Y.Offset)
+        bubble.Position = UDim2.fromOffset(x, y)
+    else
+        -- the window opens where the circle is (kept on screen)
+        local x, y = windowBounds(bubble.Position.X.Offset, bubble.Position.Y.Offset)
+        main.Position = UDim2.fromOffset(x, y)
+    end
+    applyVisibility()
+    if not on then
+        pcall(refresh) -- fresh numbers right away instead of up to a second later
+    end
+end
+
+connect(minimizeButton.Activated, function()
+    setMinimized(true)
+end)
+
+-- turning the phone / resizing the window: keep the circle and the window on screen
+pcall(function()
+    connect(gui:GetPropertyChangedSignal("AbsoluteSize"), function()
+        local bx, by = bubbleBounds(bubble.Position.X.Offset, bubble.Position.Y.Offset)
+        bubble.Position = UDim2.fromOffset(bx, by)
+        local wx, wy = windowBounds(main.Position.X.Offset, main.Position.Y.Offset)
+        main.Position = UDim2.fromOffset(wx, wy)
+    end)
 end)
 
 -- unload: saves any last change, stops every loop, restores AfkDue and the FPS cap, removes the window
@@ -2845,7 +2927,35 @@ function App.Unload()
     pcall(function() gui:Destroy() end)
     if genv[KEY] == App then genv[KEY] = nil end
 end
-connect(closeButton.Activated, App.Unload)
+
+-- the x needs two taps: the first one turns it red for 2 seconds, the second one unloads everything.
+-- (it sits right next to "-", so one slip of the thumb must not stop every loop)
+local DANGER = Color3.fromRGB(235, 87, 87)
+local closeArmed = false
+
+local function disarmClose()
+    closeArmed = false
+    pcall(function()
+        closeButton.TextColor3 = C.sub
+        closeButton.BackgroundTransparency = 1
+    end)
+end
+
+connect(closeButton.Activated, function()
+    if closeArmed then
+        App.Unload()
+        return
+    end
+    closeArmed = true
+    closeButton.TextColor3 = C.text
+    closeButton.BackgroundColor3 = DANGER
+    closeButton.BackgroundTransparency = 0.35
+    task.delay(2, function()
+        if App.alive and closeArmed then
+            disarmClose()
+        end
+    end)
+end)
 
 -- drag (mouse and touch). The movement listener only exists while a drag is going on, so nothing runs
 -- on every mouse move the rest of the time.
@@ -2863,25 +2973,51 @@ local function stopDrag()
 end
 App.StopDrag = stopDrag
 
+-- drags `target` with the pointer that started `input`. bounds(x, y) (optional) keeps it where it may go;
+-- done(travel) (optional) is told how far in pixels the pointer moved in total, so a tap can be told from a drag.
+local function beginDrag(input, target, bounds, done)
+    stopDrag()
+    local dragStart = input.Position
+    local startPosition = target.Position
+    local travel = 0
+    drag.move = UserInputService.InputChanged:Connect(function(moved)
+        if moved.UserInputType == Enum.UserInputType.MouseMovement
+            or moved.UserInputType == Enum.UserInputType.Touch then
+            local delta = moved.Position - dragStart
+            travel = math.max(travel, math.abs(delta.X), math.abs(delta.Y))
+            local x = startPosition.X.Offset + delta.X
+            local y = startPosition.Y.Offset + delta.Y
+            if bounds then
+                x, y = bounds(x, y)
+            end
+            target.Position = UDim2.new(startPosition.X.Scale, x, startPosition.Y.Scale, y)
+        end
+    end)
+    drag.finish = input.Changed:Connect(function()
+        if input.UserInputState == Enum.UserInputState.End then
+            stopDrag()
+            if done then
+                done(travel)
+            end
+        end
+    end)
+end
+
 connect(bar.InputBegan, function(input)
     if input.UserInputType == Enum.UserInputType.MouseButton1
         or input.UserInputType == Enum.UserInputType.Touch then
-        stopDrag()
-        local dragStart = input.Position
-        local startPosition = main.Position
-        drag.move = UserInputService.InputChanged:Connect(function(moved)
-            if moved.UserInputType == Enum.UserInputType.MouseMovement
-                or moved.UserInputType == Enum.UserInputType.Touch then
-                local delta = moved.Position - dragStart
-                main.Position = UDim2.new(
-                    startPosition.X.Scale, startPosition.X.Offset + delta.X,
-                    startPosition.Y.Scale, startPosition.Y.Offset + delta.Y
-                )
-            end
-        end)
-        drag.finish = input.Changed:Connect(function()
-            if input.UserInputState == Enum.UserInputState.End then
-                stopDrag()
+        beginDrag(input, main)
+    end
+end)
+
+-- the circle: drag it anywhere on screen; a tap (hardly any movement) opens the window again
+local TAP_SLOP = 6
+connect(bubble.InputBegan, function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1
+        or input.UserInputType == Enum.UserInputType.Touch then
+        beginDrag(input, bubble, bubbleBounds, function(travel)
+            if travel < TAP_SLOP then
+                setMinimized(false)
             end
         end)
     end
@@ -2891,7 +3027,8 @@ end)
 connect(UserInputService.InputBegan, function(input, processed)
     if processed then return end
     if input.KeyCode == CONFIG.ToggleKey then
-        main.Visible = not main.Visible
+        hidden = not hidden
+        applyVisibility()
     end
 end)
 
