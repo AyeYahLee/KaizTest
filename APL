@@ -1266,26 +1266,29 @@ end
 -- refresh line, the toggle, the start-up line and the three Save lines): delete the REPLAY pieces to remove it.
 --
 -- When a raid ends the game shows the RAID CLEARED! window with BACK / PLAY AGAIN / AUTO RAID. Tapping PLAY AGAIN makes
--- the game call Raid:InvokeServer("replayWinter", <request counter>, nil). The counter is added by the game's own
--- Request module (RaidUI OnClick -> request -> Request.Call), so it can not be sent by hand. Instead the game's own
--- OnClick function is found by the text it holds ("replayWinter", with getgc) and called, exactly as the button does.
---   * Remotes.Battle "raidend" only wakes the loop up (the window needs a moment to appear). A slow check every
+-- the game call Raid:InvokeServer("replayWinter", replayId, nil). The replayId is a number inside the raid result
+-- table the game already holds (result.replayId, with replayDelay = seconds to wait). Nothing else is added to the call
+-- (the game's Request module only wraps it), so the script sends exactly that call itself:
+--   * replayId comes from the Battle "raidend" message when it carries one, otherwise it is read from the result
+--     table in memory (getgc). Every id is used once.
+--   * Remotes.Battle "raidend" also wakes the loop up (the window needs a moment to appear). A slow check every
 --     2 s is the safety net in case that message is ever missed.
---   * A press only counts once the PLAY AGAIN button is gone. If it is still there 2 s later the function is searched
---     again and the press is repeated. After 3 failed presses in a row it rests for 20 s.
+--   * A press counts when the server answers ok, or when the PLAY AGAIN button is gone. If neither happens it tries
+--     again a second later. It never gives up.
 --   * The switch is saved with the other settings. CONFIG.ReplayAutoStart is only used on the first run.
 local Replay = {
     on = false,
     count = 0,           -- replays that worked (the button went away after the press)
     fails = 0,           -- presses in a row that did nothing
     mode = "replayWinter",
-    onClick = nil,       -- the game's own PLAY AGAIN function (found once, see Replay.findOnClick)
-    noClickUntil = 0,    -- after a failed search, do not search again before this time
     pending = nil,       -- { at } while a press waits to be confirmed
     restUntil = 0,
-    inflight = 0,        -- presses of the game's function that have not finished yet (capped at 3)
-    busySince = nil,     -- when the cap was first hit (self-heals after 20 s)
     kickAt = 0,          -- when the game last said a raid ended
+    eventId = nil,       -- replayId taken from the "raidend" message, when it carries one
+    cachedId = nil,      -- replayId found for the raid on screen
+    used = {},           -- replayIds already sent
+    remoteBusy = false,  -- a direct call is waiting for the server
+    cooldownUntil = 0,   -- after an ok answer, give the window a moment to close
     conn = nil,          -- listener on Remotes.Battle while the switch is on
     last = "off",
     lastAt = 0,
@@ -1324,37 +1327,6 @@ function Replay.find()
     return nil
 end
 
--- the game's own OnClick function of the PLAY AGAIN button: a function from the RaidUI script that holds "replayWinter"
-function Replay.findOnClick()
-    local getConstants = (typeof(debug) == "table" and debug.getconstants) or getconstants
-    if typeof(getgc) ~= "function" or typeof(getConstants) ~= "function" then return nil end
-    local okList, list = pcall(getgc)
-    if not okList or type(list) ~= "table" then return nil end
-    for index = 1, #list do
-        local item = list[index]
-        if type(item) == "function" and (typeof(islclosure) ~= "function" or islclosure(item)) then
-            local okSource, source = pcall(function() return debug.info(item, "s") end)
-            if okSource and type(source) == "string" and string.find(source, "RaidUI", 1, true) then
-                local okC, constants = pcall(getConstants, item)
-                if okC and type(constants) == "table" then
-                    for _, constant in pairs(constants) do
-                        if constant == Replay.mode then
-                            return item
-                        end
-                    end
-                end
-            end
-        end
-        if index % 1500 == 0 then
-            task.wait() -- the list can hold tens of thousands of functions: give the game a frame now and then
-            if not (App.alive and Replay.on) then
-                return nil
-            end
-        end
-    end
-    return nil
-end
-
 -- The button reads "WAIT 2S" for a while after some raids, and the game ignores presses then.
 -- Returns true when the button is ready (it does not say WAIT). If its text can't be read, it counts as ready.
 function Replay.ready(button)
@@ -1370,123 +1342,87 @@ function Replay.ready(button)
     return not string.find(string.lower(table.concat(parts, " ")), "wait", 1, true)
 end
 
--- Three ways to press PLAY AGAIN. After a press that did nothing, the next one uses the next way:
---   "button"  fires what THIS button is connected to right now (the live handler, never an old copy)
---   "game"    the game's own OnClick function (found with getgc)
---   "tap"     a real tap on the button, like a finger
-Replay.methods = { "button", "game", "tap" }
-Replay.methodIndex = 1
+-- the replayId of the raid result on screen, or nil. Ids already sent are skipped, the highest one left wins.
+function Replay.findReplayId()
+    if Replay.eventId and not Replay.used[Replay.eventId] then
+        return Replay.eventId
+    end
+    if typeof(getgc) ~= "function" then return nil end
+    local okList, list = pcall(getgc, true)
+    if not okList or type(list) ~= "table" then return nil end
+    local best
+    for index = 1, #list do
+        local item = list[index]
+        if type(item) == "table" then
+            local id = rawget(item, "replayId")
+            if type(id) == "number" and rawget(item, "result") == "win"
+                and not Replay.used[id] and (best == nil or id > best) then
+                best = id
+            end
+        end
+        if index % 2000 == 0 then
+            task.wait() -- the list can be big: give the game a frame now and then
+            if not (App.alive and Replay.on) then
+                return nil
+            end
+        end
+    end
+    return best
+end
 
--- way "game". returns true, or (false, "nofn" | "busy")
-function Replay.pressGame()
-    local fn = Replay.onClick
-    if not fn and os.clock() >= Replay.noClickUntil then
-        fn = Replay.findOnClick()
-        if fn then
-            Replay.onClick = fn
-        else
-            Replay.noClickUntil = os.clock() + 5 -- the search is heavy, but try again soon
-        end
+-- the press: the same server call the button makes, Raid:InvokeServer("replayWinter", replayId, nil).
+-- returns true, or (false, "noremote" | "noid" | "busy"). The answer arrives later in state.
+function Replay.pressRemote(state)
+    local remote = Net.get("Raid")
+    if not (remote and remote:IsA("RemoteFunction")) then
+        return false, "noremote"
     end
-    if not fn then
-        return false, "nofn"
-    end
-    if Replay.inflight >= 3 then
-        -- the game has not answered the last presses yet: pressing more would only pile up waiting threads
-        Replay.busySince = Replay.busySince or os.clock()
-        if os.clock() - Replay.busySince > 20 then
-            Replay.inflight, Replay.busySince = 0, nil -- an answer never came: start fresh
-        end
+    if Replay.remoteBusy then
         return false, "busy"
     end
-    Replay.busySince = nil
-    Replay.inflight = Replay.inflight + 1
+    local id = Replay.cachedId
+    if not id then
+        id = Replay.findReplayId()
+        Replay.cachedId = id
+    end
+    if not id then
+        return false, "noid"
+    end
+    Replay.remoteBusy = true
     task.spawn(function()
-        pcall(fn)
-        Replay.inflight = math.max(0, Replay.inflight - 1)
+        local okCall, result = pcall(Net.invoke, remote, 8, Replay.mode, id, nil)
+        Replay.remoteBusy = false
+        if okCall and type(result) == "table" and result.ok then
+            Replay.used[id] = true
+            state.ok = true
+        else
+            state.fail = true
+        end
     end)
     return true
 end
 
--- way "button". returns true, or (false, "noconn")
-function Replay.pressButton(button)
-    for _, signalName in ipairs({ "Activated", "MouseButton1Click" }) do
-        local fired = false
-        if typeof(getconnections) == "function" then
-            local okList, list = pcall(getconnections, button[signalName])
-            if okList and type(list) == "table" then
-                for _, connection in ipairs(list) do
-                    if pcall(function() connection:Fire() end) then
-                        fired = true
-                    end
-                end
-            end
-        end
-        if not fired and typeof(firesignal) == "function" then
-            fired = pcall(firesignal, button[signalName])
-        end
-        if fired then
-            return true
-        end
-    end
-    return false, "noconn"
-end
-
--- way "tap". returns true, or (false, "novim" | "covered")
-function Replay.pressTap(button)
-    local okV, vim = pcall(game.GetService, game, "VirtualInputManager")
-    if not (okV and vim) then
-        return false, "novim"
-    end
-    local center = button.AbsolutePosition + button.AbsoluteSize / 2
-    -- our own window / circle must not sit on top of the button, or the tap would hit it instead
-    local window = App.gui
-    if window then
-        for _, child in ipairs(window:GetChildren()) do
-            if child:IsA("GuiObject") and child.Visible then
-                local pos, size = child.AbsolutePosition, child.AbsoluteSize
-                if center.X >= pos.X and center.X <= pos.X + size.X and center.Y >= pos.Y and center.Y <= pos.Y + size.Y then
-                    return false, "covered"
-                end
-            end
-        end
-    end
-    local x, y = center.X, center.Y
-    local screen = button:FindFirstAncestorOfClass("ScreenGui")
-    if screen and not screen.IgnoreGuiInset then
-        local okI, inset = pcall(function() return game:GetService("GuiService"):GetGuiInset() end)
-        if okI and inset then
-            x, y = x + inset.X, y + inset.Y
-        end
-    end
-    pcall(vim.SendMouseMoveEvent, vim, x, y, game)
-    pcall(vim.SendMouseButtonEvent, vim, x, y, 0, true, game, 1)
-    task.wait(0.05)
-    pcall(vim.SendMouseButtonEvent, vim, x, y, 0, false, game, 1)
-    return true
-end
-
--- one press with the current way. returns true, or (false, reason)
-function Replay.press(button)
-    local method = Replay.methods[Replay.methodIndex] or "button"
-    if method == "game" then
-        if Replay.fails > 0 then
-            Replay.onClick = nil -- after a miss, look for a fresh copy of the function
-        end
-        return Replay.pressGame()
-    elseif method == "button" then
-        return Replay.pressButton(button)
-    end
-    return Replay.pressTap(button)
+function Replay.press(state)
+    return Replay.pressRemote(state)
 end
 
 function Replay.attach()
     if Replay.conn then return end
     local remote = Net.get("Battle")
     if remote and remote:IsA("RemoteEvent") then
-        Replay.conn = connect(remote.OnClientEvent, function(kind)
+        Replay.conn = connect(remote.OnClientEvent, function(kind, ...)
             if kind == "raidend" then
                 Replay.kickAt = os.clock()
+                Replay.eventId = nil
+                for _, arg in ipairs({ ... }) do
+                    if type(arg) == "table" then
+                        local id = rawget(arg, "replayId")
+                        if type(id) == "number" then
+                            Replay.eventId = id
+                            break
+                        end
+                    end
+                end
             end
         end)
     end
@@ -1515,26 +1451,39 @@ function Replay.step()
     local fast = now - Replay.kickAt < 12 -- a raid just ended: look more often
 
     if Replay.pending then
-        if not button then
-            -- the button is gone: the press worked
+        local pending = Replay.pending
+        local state = pending.state
+        if state.ok or not button then
+            -- the server said ok, or the button is gone: the press worked
             Replay.pending = nil
             Replay.count = Replay.count + 1
             Replay.fails = 0
             Replay.lastAt = now
             Replay.last = "Pressed PLAY AGAIN"
+            if state.ok then
+                Replay.cooldownUntil = now + 3 -- the window needs a moment to close
+            end
             return 0.5
         end
-        if now - Replay.pending.at < 0.5 then
+        -- wait for the server's answer (the call gives up by itself after 8 s)
+        if not state.fail and now - pending.at < 10 then
             return 0.1
         end
-        -- still there: that way did nothing. Never give up: press again, with the next way
+        -- the server said no, or did not answer. Never give up: look for the id again and press again in a second
         Replay.pending = nil
         Replay.fails = Replay.fails + 1
-        Replay.methodIndex = Replay.methodIndex % #Replay.methods + 1
+        Replay.cachedId = nil
+        Replay.last = string.format("Server did not accept PLAY AGAIN, retrying (%d)", Replay.fails)
+        return 1
+    end
+
+    if button and now < Replay.cooldownUntil then
+        return 0.25
     end
 
     if not button then
         Replay.fails = 0 -- the next raid starts fresh
+        Replay.cachedId = nil
         Replay.last = "Waiting for PLAY AGAIN"
         return fast and 0.1 or 2
     end
@@ -1544,20 +1493,14 @@ function Replay.step()
         return 0.1 -- presses during the countdown do nothing, so none are sent and none count as misses
     end
 
-    local pressed
-    for _ = 1, #Replay.methods do
-        pressed = Replay.press(button)
-        if pressed then
-            break
-        end
-        Replay.methodIndex = Replay.methodIndex % #Replay.methods + 1 -- this way is not possible right now
-    end
+    local state = {}
+    local pressed = Replay.press(state)
     if not pressed then
         Replay.fails = Replay.fails + 1
         Replay.last = string.format("Can't press PLAY AGAIN yet, retrying (%d)", Replay.fails)
         return 1
     end
-    Replay.pending = { at = now }
+    Replay.pending = { at = now, state = state }
     Replay.last = string.format("Pressing PLAY AGAIN (try %d)", Replay.fails + 1)
     return 0.1
 end
@@ -1575,8 +1518,7 @@ function Replay.setOn(on)
     Replay.on = on
     stopLoop("replay")
     Replay.pending, Replay.fails, Replay.restUntil = nil, 0, 0
-    Replay.onClick = nil -- a fresh search for the game's function
-    Replay.methodIndex = 1
+    Replay.cachedId, Replay.eventId, Replay.cooldownUntil = nil, nil, 0
     if not on then
         Replay.detach()
         Replay.last = "off"
