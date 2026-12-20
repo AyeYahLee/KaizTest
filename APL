@@ -35,6 +35,15 @@
       - Auto eat eats the next one when the running one has less than CONFIG.EatBelow seconds left.
         Auto cook keeps "Keep in bag" foods of the picked kind in your bag, as far as your ingredients go.
 
+    AUTO CLAIM (read from the game's own scripts: Shared.Meta and the Rewards / Index / Notes menus)
+      - Shared.Meta.Claimable(data) is what lights the game's red dots (daily, missions, milestones, index). It is
+        read locally every CONFIG.ClaimEvery seconds, so nothing goes to the server while nothing is claimable
+      - when a dot is lit, the same call the button makes goes out through Remotes.Claim:
+        ("daily"), ("all") for the missions, ("milestone", id) for one milestone / collection reward
+      - after joining it also tries ("offline") up to 3 times and ("group") once (the server refuses the group
+        reward if you are not in the group). A refused claim is not repeated for 5 minutes, so a surprise
+        can never turn into a stream of calls
+
     DISCORD (your own webhook; each account posts with its own Roblox name)
       - Gem report every "Report every (min)" minutes: gems earned / spent, raid clears, average clear time,
         gems per clear and the estimated gems per hour / day (raids only). Earned = every increase of your gem count; clears =
@@ -65,7 +74,7 @@
       - server calls have a timeout; at most 3 hung calls are ever tolerated
 
     WINDOW
-      - four tabs: Main (anti AFK, FPS limit), Summon (auto + free summon, banner / mythic / tier / pull size),
+      - four tabs: Main (anti AFK, FPS limit, auto claim), Summon (auto + free summon, banner / mythic / tier / pull size),
         Food (auto cook, auto eat) and Discord (reports, gear alerts, webhook). Each tab has its own status rows.
       - a small green dot on a tab name means something in that tab is switched on
       - pick lists (banner, mythics, tier, pull size, food) are one compact bar showing what is picked:
@@ -109,6 +118,11 @@ local CONFIG = {
     WebhookUrl = "",                     -- optional: your Discord webhook URL (the window's Webhook box replaces it once used)
     ReportMinutes = 60,                  -- gem report interval in minutes (first run only)
     GearMinRarity = 7,                   -- secret gear alerts: 7 = SECRET and DIVINE, 8 = DIVINE only, 6 = LIMITED and up
+    ClaimAutoStart = true,               -- Auto claim rewards on when the script starts (first run only)
+    ClaimEvery = 30,                     -- seconds between checks for something to claim (minimum 10)
+    ClaimTimeout = 15,                   -- seconds to wait for the server to answer a claim
+    ClaimOffline = true,                 -- also claim the offline reward after joining (tries up to 3 times)
+    ClaimGroup = true,                   -- also try the one-time group reward once per session
 }
 
 --========================--
@@ -196,7 +210,7 @@ end
 --========================--
 -- Game access            --
 --========================--
-local Game = { Defs = nil, defsReady = false, Ramen = nil, ramenReady = false }
+local Game = { Defs = nil, defsReady = false, Ramen = nil, ramenReady = false, Meta = nil, metaReady = false, Pets = nil }
 
 local function requireGame(path)
     local previous = getthreadidentity and getthreadidentity()
@@ -233,6 +247,14 @@ function Game.waitRamen(isAlive)
         task.wait(0.2)
     end
     return Game.Ramen
+end
+
+-- same for Shared.Meta (what is claimable: daily, missions, milestones)
+function Game.waitMeta(isAlive)
+    while not Game.metaReady and isAlive() do
+        task.wait(0.2)
+    end
+    return Game.Meta
 end
 
 -- account data (gems, owned units...). We only ever READ from the game's table.
@@ -1029,6 +1051,214 @@ function Food.setEat(on)
 end
 
 --========================--
+-- Auto Claim rewards     --
+--========================--
+-- The game itself knows what can be claimed: Shared.Meta.Claimable(data) is what lights the red dots in its
+-- menus. We read that locally (no server traffic) and only when a dot is lit make the same call the button
+-- makes, through the Claim remote (found in the game's Rewards / Index / Notes menus):
+--   Claim("daily")           the daily gift
+--   Claim("all")             the missions (the CLAIM ALL button)
+--   Claim("milestone", id)   one milestone / collection reward
+--   Claim("offline")         what you earned while away (tried a few times after joining)
+--   Claim("group")           the one-time group reward (the server refuses it if you are not in the group)
+-- A refused claim is not tried again for 5 minutes, and a new check never starts while one is still running.
+local Claim = {
+    on = false,
+    busy = false,       -- one check at a time, even if the switch is flipped fast
+    total = 0,          -- rewards claimed since the script started
+    last = "off",       -- first line of the status
+    lastWhat = nil,     -- what was claimed most recently
+    lastAt = 0,
+    blocked = {},       -- key -> os.clock() before which that claim is not tried again (one entry per claim kind)
+    session = {},       -- offline / group: how often they were tried
+}
+
+local SESSION_CLAIMS = {
+    { key = "offline", label = "Offline reward", config = "ClaimOffline", tries = 3 },
+    { key = "group", label = "Group reward", config = "ClaimGroup", tries = 1 },
+}
+
+local function agoText(seconds)
+    seconds = math.max(0, math.floor(seconds))
+    if seconds < 90 then
+        return string.format("%ds", seconds)
+    elseif seconds < 5400 then
+        return string.format("%dm", math.floor(seconds / 60))
+    end
+    return string.format("%dh", math.floor(seconds / 3600))
+end
+
+-- one claim call. returns true when the server handed something out
+function Claim.try(label, key, ...)
+    if os.clock() < (Claim.blocked[key] or 0) then
+        return false
+    end
+    local remote = Net.get("Claim")
+    if not remote then
+        Claim.last = "The game has no Claim remote any more"
+        Claim.blocked[key] = os.clock() + 300
+        return false
+    end
+    local result, message = Net.invoke(remote, math.max(5, tonumber(CONFIG.ClaimTimeout) or 15), ...)
+    if not result then
+        Claim.last = string.format("%s: no answer (%s)", label, tostring(message))
+        Claim.blocked[key] = os.clock() + 120
+        return false
+    end
+    if result.ok then
+        local reward = result.reward
+        local count = type(reward) == "table" and tonumber(reward.count) or 1
+        if count < 1 then
+            -- "ok" but nothing was handed out: do not ask again soon
+            Claim.last = label .. ": nothing to claim"
+            Claim.blocked[key] = os.clock() + 300
+            return false
+        end
+        Claim.total = Claim.total + count
+        Claim.lastWhat, Claim.lastAt = label, os.clock()
+        Claim.last = "Claimed " .. label
+        Claim.blocked[key] = os.clock() + 6 -- time for the game's data to catch up
+        return true
+    end
+    Claim.last = string.format("%s refused: %s", label, string.upper(tostring(result.msg or "no reason given")))
+    Claim.blocked[key] = os.clock() + 300
+    return false
+end
+
+-- one check. returns seconds to wait
+function Claim.check(isAlive)
+    if Game.metaReady and not Game.Meta then
+        Claim.last = "Shared.Meta not found (the game changed?)"
+        return 60
+    end
+    local meta, data = Game.Meta, Data.get()
+    if not (meta and data) then
+        Claim.last = "Waiting for game data..."
+        return 3
+    end
+    if type(meta.Claimable) ~= "function" then
+        Claim.last = "Shared.Meta has no Claimable (the game changed?)"
+        return 60
+    end
+    local okFlags, flags = pcall(meta.Claimable, data)
+    if not okFlags or type(flags) ~= "table" then
+        Claim.last = "Could not read what is claimable"
+        return 30
+    end
+
+    local claimed = false
+
+    -- the daily gift
+    if flags.daily and isAlive() then
+        if Claim.try("Daily gift", "daily", "daily") then
+            claimed = true
+        end
+    end
+
+    -- milestones and collection rewards: the same test the game uses for its dot, one claim for each one that is ready
+    local refused = false
+    if (flags.milestones or flags.index) and type(meta.Milestones) == "table"
+        and type(meta.MilestoneProgress) == "function" then
+        local sent = 0
+        for _, milestone in ipairs(meta.Milestones) do
+            if not isAlive() or sent >= 6 then
+                break
+            end
+            local id = type(milestone) == "table" and milestone.id or nil
+            local done = type(data.ms) == "table" and data.ms[id]
+            if id and not done then
+                local okProgress, progress = pcall(meta.MilestoneProgress, data, milestone)
+                local key = "ms:" .. tostring(id)
+                if okProgress and (tonumber(progress) or 0) >= (tonumber(milestone.goal) or math.huge)
+                    and os.clock() >= (Claim.blocked[key] or 0) then
+                    sent = sent + 1
+                    if Claim.try("Milestone " .. tostring(id), key, "milestone", id) then
+                        claimed = true
+                    else
+                        refused = true
+                    end
+                    task.wait(0.4)
+                end
+            end
+        end
+    end
+
+    -- the missions (CLAIM ALL). Also tried once if a single milestone was refused: "all" may take it
+    if isAlive() and (flags.missions or refused) then
+        if Claim.try("Missions", "all", "all") then
+            claimed = true
+        end
+    end
+
+    -- offline reward and group reward: a few tries after joining, never more
+    for _, entry in ipairs(SESSION_CLAIMS) do
+        if not isAlive() then
+            break
+        end
+        local state = Claim.session[entry.key]
+        if not state then
+            state = { tries = 0, done = false, nextAt = os.clock() + 5 }
+            Claim.session[entry.key] = state
+        end
+        if CONFIG[entry.config] ~= false and not state.done and state.tries < entry.tries
+            and os.clock() >= state.nextAt then
+            state.tries = state.tries + 1
+            state.nextAt = os.clock() + 60 * state.tries -- next try after 60 s, then 120 s
+            Claim.blocked[entry.key] = nil
+            if Claim.try(entry.label, entry.key, entry.key) then
+                state.done = true
+                claimed = true
+            end
+        end
+    end
+
+    if claimed then
+        return 6 -- look again soon: one claim can unlock the next
+    end
+    if not (flags.daily or flags.missions or flags.milestones or flags.index) then
+        Claim.last = "Nothing to claim"
+    end
+    return math.max(10, tonumber(CONFIG.ClaimEvery) or 30)
+end
+
+function Claim.statusText()
+    local text = Claim.last
+    if Claim.lastWhat then
+        text = string.format("%s\n%d claimed  ·  last: %s %s ago", text, Claim.total, Claim.lastWhat, agoText(os.clock() - Claim.lastAt))
+    end
+    return text
+end
+
+function Claim.setOn(on)
+    if Claim.on == on then return end
+    Claim.on = on
+    if not on then
+        stopLoop("claim")
+        Claim.last = "off"
+        return
+    end
+    Claim.last = "Starting..."
+    startLoop("claim", function(isAlive)
+        Game.waitMeta(isAlive)
+        while isAlive() do
+            local pause = 2
+            if not Claim.busy then
+                Claim.busy = true
+                local ok, result = pcall(Claim.check, isAlive)
+                Claim.busy = false
+                if ok then
+                    pause = result or 10
+                else
+                    Claim.last = "Error: " .. tostring(result)
+                    pause = 30
+                end
+            end
+            sleep(pause, isAlive)
+        end
+    end)
+end
+
+--========================--
 -- Discord webhook        --
 --========================--
 -- Sends two kinds of messages to YOUR Discord webhook, each with this account's Roblox name:
@@ -1629,6 +1859,739 @@ end
 --========================--
 -- Keeps the switches and picks in a file in the executor's workspace folder.
 -- Without writefile / readfile (or with CONFIG.SaveSettings = false) all of this stays switched off.
+--========================--
+-- Auto Trade             --
+--========================--
+-- Trades with ONE named player only. Protocol copied from Noxar's trade module (Remotes.Trade is a
+-- RemoteFunction: "players", "ask", "yes", "no", "add", "remove", "ready", "cancel"; Remotes.TradeEv is the
+-- event: "request", "open", "update", "declined", "done", "closed", "failed").
+--   * Auto send   : asks your target to trade, adds the items you picked, then marks the trade READY.
+--   * Auto accept : accepts a request from your target (nobody else), marks READY when your side only holds
+--                   items you picked (or nothing) and something is being traded.
+--   * Everybody else is ignored: no answer, no decline, no offer. The target is matched by Roblox account id
+--     (looked up from the username you typed), never by display name alone.
+--   * Offered pieces must pass the game's own rules: gear Meta.GearTradeable (Legendary+), fighters
+--     Defs.CharTradeable, eggs / items not "bound". Equipped gear (Meta.Wearer), the equipped pet, locked
+--     pieces and gear being reforged are skipped. Fighters always keep one copy.
+local Trade = {
+    send = false,
+    accept = false,
+    target = "",          -- the username typed in the window
+    targetId = nil,       -- its Roblox account id
+    targetName = nil,
+    targetState = "none", -- "none", "checking", "ok", "not found", "you"
+    maxPerTrade = 10,     -- items per trade (a stack of eggs counts as one)
+    stackAmount = 0,      -- eggs / items per trade, 0 = all of the stack
+    includeWorn = false,  -- off: equipped gear / equipped pet / the last copy of a fighter are never offered
+    keepStarPets = true,  -- starred and shiny pets are never offered
+    selected = {},        -- ["gear:eq_sb_mantle"] = true, ["char:fox"], ["pet:pet_monkey"], ["egg:beast"]
+    catalog = {}, index = {}, catalogReady = false,
+    room = nil, roomId = 0, openedAt = 0, updatedAt = 0,
+    offered = false, added = {}, filling = false, reacting = false,
+    players = {}, playersAt = 0, askedAt = 0,
+    note = "Idle", why = "-", done = 0, last = "No trades yet",
+    conn = nil,
+}
+
+local GEAR_NAME = { "Common", "Uncommon", "Epic", "Legendary", "Mythic", "Limited", "Secret", "Divine" }
+local GEAR_TIER = { 1, 1, 2, 3, 4, 5, 6, 7 }
+local PET_NAME = { "Common", "Epic", "Legendary", "Mythic", "Secret", "Divine" }
+local PET_TIER = { 1, 2, 3, 4, 6, 7 }
+local NAME_TIER = { Common = 1, Uncommon = 1, Rare = 1, Epic = 2, Legendary = 3, Mythic = 4, Limited = 5, Secret = 6, Divine = 7 }
+Trade.CATEGORIES = { "Gear", "Fighters", "Secret units", "Pets", "Eggs & items" }
+
+local function lower(text)
+    return string.lower(tostring(text or ""))
+end
+
+local function plural(count, word)
+    return string.format("%d %s%s", count, word, count == 1 and "" or "s")
+end
+
+function Trade.call(...)
+    local remote = Net.get("Trade")
+    if not (remote and remote:IsA("RemoteFunction")) then
+        return nil, "no trade remote"
+    end
+    local result, message = Net.invoke(remote, 8, ...)
+    if result and result.ok == false and result.msg then
+        Trade.note = tostring(result.msg)
+    end
+    return result, message
+end
+
+function Trade.selectedList()
+    local list = {}
+    for id in pairs(Trade.selected) do
+        table.insert(list, id)
+    end
+    table.sort(list)
+    return list
+end
+
+----------------------------------------------------------------------------------------------------
+-- the player we trade with
+----------------------------------------------------------------------------------------------------
+function Trade.setTarget(text)
+    local name = string.gsub(tostring(text or ""), "[%s@]", "")
+    Trade.target, Trade.targetId, Trade.targetName = name, nil, nil
+    Trade.targetState = name == "" and "none" or "checking"
+    if name == "" then return end
+    task.spawn(function()
+        local wanted = lower(name)
+        local id, canonical
+        for _, other in ipairs(Players:GetPlayers()) do
+            if lower(other.Name) == wanted then -- the account name, not the display name
+                id, canonical = other.UserId, other.Name
+                break
+            end
+        end
+        if not id then
+            local ok, result = pcall(function()
+                return Players:GetUserIdFromNameAsync(name)
+            end)
+            if ok and tonumber(result) then
+                id, canonical = tonumber(result), name
+            end
+        end
+        if Trade.target ~= name then return end -- the box changed meanwhile
+        if id == Player.UserId then
+            Trade.targetState = "you"
+        elseif id then
+            Trade.targetId, Trade.targetName, Trade.targetState = id, canonical, "ok"
+        else
+            Trade.targetState = "not found"
+        end
+    end)
+end
+
+function Trade.isTarget(userId)
+    return Trade.targetId ~= nil and tonumber(userId) == Trade.targetId
+end
+
+-- is the other side of this room our target?
+function Trade.partnerIsTarget(room)
+    if type(room) ~= "table" or not Trade.targetId then return false end
+    local id = tonumber(room.partnerId or room.partnerUserId or room.pid)
+    if id then
+        return id == Trade.targetId -- the room names the account: that decides
+    end
+    local partner = room.partner
+    if type(partner) ~= "string" then return false end
+    local key = lower(partner)
+    if Trade.targetName and key == lower(Trade.targetName) then return true end
+    local player = Players:GetPlayerByUserId(Trade.targetId)
+    if player and (key == lower(player.Name) or key == lower(player.DisplayName)) then
+        -- a display name is not unique: only trust it when nobody else in the server has that name
+        local same = 0
+        for _, other in ipairs(Players:GetPlayers()) do
+            if lower(other.Name) == key or lower(other.DisplayName) == key then
+                same = same + 1
+            end
+        end
+        return same == 1
+    end
+    return false
+end
+
+----------------------------------------------------------------------------------------------------
+-- every item the game can trade (the picker list). Built from the game's own definition tables.
+----------------------------------------------------------------------------------------------------
+function Trade.buildCatalog()
+    local list, index = {}, {}
+    local function add(entry)
+        if not index[entry.id] then
+            index[entry.id] = entry
+            table.insert(list, entry)
+        end
+    end
+    local defs, meta, equip, pets = Game.Defs, Game.Meta, Game.Equip, Game.Pets
+
+    if equip and type(equip.Defs) == "table" then
+        for key, def in pairs(equip.Defs) do
+            if type(def) == "table" then
+                local rarity = tonumber(def.r) or 1
+                local ok, tradeable = true, true
+                if meta and type(meta.GearTradeable) == "function" then
+                    ok, tradeable = pcall(meta.GearTradeable, { t = key, r = rarity })
+                end
+                if ok and tradeable then
+                    add({ id = "gear:" .. key, kind = "gear", key = key, name = tostring(def.name or key),
+                        tier = GEAR_TIER[rarity] or 1, tag = GEAR_NAME[rarity] or "?", group = "Gear" })
+                end
+            end
+        end
+    end
+
+    if defs and type(defs.Chars) == "table" then
+        for id, def in pairs(defs.Chars) do
+            if type(def) == "table" and type(defs.CharTradeable) == "function" then
+                local ok, tradeable = pcall(defs.CharTradeable, id)
+                if ok and tradeable then
+                    local okR, info = pcall(defs.RarityOf, id)
+                    local rarityName = okR and type(info) == "table" and tostring(info.name) or "Common"
+                    add({ id = "char:" .. id, kind = "char", key = id, name = tostring(def.name or id),
+                        tier = NAME_TIER[rarityName] or 1, tag = rarityName, group = "Fighters" })
+                end
+            end
+        end
+    end
+
+    if pets and type(pets.Defs) == "table" then
+        for key, def in pairs(pets.Defs) do
+            if type(def) == "table" then
+                local rarity = tonumber(def.rarity) or 1
+                add({ id = "pet:" .. key, kind = "pet", key = key, name = tostring(def.name or key),
+                    tier = PET_TIER[rarity] or 1, tag = PET_NAME[rarity] or "?", group = "Pets" })
+            end
+        end
+    end
+
+    if pets then
+        -- secret fighters (and unit items) are traded as bag stacks, not as fighter copies
+        local special = {}
+        for tableName, label in pairs({ SecretStacks = "Secret", UnitStacks = "Unit" }) do
+            local source = pets[tableName]
+            if type(source) == "table" then
+                for charKey, stack in pairs(source) do
+                    if type(stack) == "table" and type(stack.key) == "string" then
+                        special[stack.key] = true
+                        if not stack.bound then
+                            local charDef = defs and type(defs.Chars) == "table" and type(charKey) == "string" and defs.Chars[charKey]
+                            local tier = label == "Secret" and 6 or 4
+                            local tag = label
+                            if type(charDef) == "table" then
+                                if charDef.divine then tier, tag = 7, "Divine" end
+                            end
+                            add({ id = "egg:" .. stack.key, kind = "egg", key = stack.key,
+                                name = tostring(type(charDef) == "table" and charDef.name or stack.name or stack.key),
+                                tier = tier, tag = tag .. " unit", group = "Secret units" })
+                        end
+                    end
+                end
+            end
+        end
+        for _, stack in ipairs(type(pets.Stacks) == "table" and pets.Stacks or {}) do
+            if type(stack) == "table" and type(stack.key) == "string" and not stack.bound and not special[stack.key] then
+                add({ id = "egg:" .. stack.key, kind = "egg", key = stack.key,
+                    name = tostring(stack.name or stack.key), tier = 1,
+                    tag = stack.paid and "paid" or "item", group = "Eggs & items" })
+            end
+        end
+    end
+
+    table.sort(list, function(a, b)
+        if a.tier ~= b.tier then return a.tier > b.tier end
+        return a.name < b.name
+    end)
+    Trade.catalog, Trade.index, Trade.catalogReady = list, index, #list > 0
+    return #list
+end
+
+function Trade.nameOf(id)
+    local entry = Trade.index[id]
+    if entry then return entry.name end
+    return (string.gsub(tostring(id), "^%a+:", ""))
+end
+
+----------------------------------------------------------------------------------------------------
+-- what you own of each picked item, and what may be offered right now
+----------------------------------------------------------------------------------------------------
+local function gearNumber(id)
+    return tonumber(string.match(tostring(id), "%d+")) or 0
+end
+
+-- returns { kind, key, name, have, offer, ids, text }
+function Trade.inspect(data, id)
+    local kind, key = string.match(tostring(id), "^(%a+):(.+)$")
+    local info = { kind = kind, key = key, name = Trade.nameOf(id), have = 0, offer = 0, ids = {} }
+    if not (kind and key and type(data) == "table") then
+        info.text = "no data yet"
+        return info
+    end
+    local meta, defs, pets = Game.Meta, Game.Defs, Game.Pets
+    local notes = {}
+
+    if kind == "gear" then
+        local worn, locked, busy, cannot = 0, 0, 0, 0
+        for gearId, gear in pairs(type(data.gear) == "table" and data.gear or {}) do
+            if type(gear) == "table" and gear.t == key then
+                info.have = info.have + 1
+                local isWorn = false
+                if meta and type(meta.Wearer) == "function" then
+                    local ok, who = pcall(meta.Wearer, data, gearId)
+                    isWorn = ok and who ~= nil
+                end
+                if gear.lk then
+                    locked = locked + 1
+                elseif type(data.smithPending) == "table" and data.smithPending.id == gearId then
+                    busy = busy + 1
+                elseif isWorn and not Trade.includeWorn then
+                    worn = worn + 1
+                elseif meta and type(meta.GearTradeable) == "function" and not meta.GearTradeable(gear) then
+                    cannot = cannot + 1
+                else
+                    table.insert(info.ids, gearId)
+                end
+            end
+        end
+        table.sort(info.ids, function(a, b) return gearNumber(a) < gearNumber(b) end)
+        info.offer = #info.ids
+        if worn > 0 then table.insert(notes, worn .. " equipped") end
+        if locked > 0 then table.insert(notes, locked .. " locked") end
+        if busy > 0 then table.insert(notes, busy .. " in the smith") end
+        if cannot > 0 then table.insert(notes, cannot .. " not tradeable") end
+
+    elseif kind == "pet" then
+        local equipped, locked, kept = 0, 0, 0
+        for petId, pet in pairs(type(data.petBag) == "table" and data.petBag or {}) do
+            if type(pet) == "table" and pet.k == key then
+                info.have = info.have + 1
+                if pet.lk then
+                    locked = locked + 1
+                elseif petId == data.petId and not Trade.includeWorn then
+                    equipped = equipped + 1
+                elseif Trade.keepStarPets and ((tonumber(pet.st) or 0) > 0 or pet.sh) then
+                    kept = kept + 1
+                else
+                    table.insert(info.ids, petId)
+                end
+            end
+        end
+        table.sort(info.ids, function(a, b) return gearNumber(a) < gearNumber(b) end)
+        info.offer = #info.ids
+        if equipped > 0 then table.insert(notes, equipped .. " equipped") end
+        if locked > 0 then table.insert(notes, locked .. " locked") end
+        if kept > 0 then table.insert(notes, kept .. " kept (starred / shiny)") end
+
+    elseif kind == "char" then
+        info.have = tonumber(type(data.owned) == "table" and data.owned[key]) or 0
+        local okT, tradeable = false, false
+        if defs and type(defs.CharTradeable) == "function" then
+            okT, tradeable = pcall(defs.CharTradeable, key)
+        end
+        if not (okT and tradeable) then
+            table.insert(notes, "not tradeable")
+        else
+            info.offer = Trade.includeWorn and info.have or math.max(0, info.have - 1)
+            if not Trade.includeWorn and info.have > 0 then
+                table.insert(notes, "1 kept")
+            end
+        end
+
+    elseif kind == "egg" then
+        local stack = pets and type(pets.Stack) == "table" and pets.Stack[key]
+        if type(stack) == "table" and stack.bound then
+            table.insert(notes, "bound")
+        elseif pets and type(pets.Eggs) == "function" then
+            local ok, have = pcall(pets.Eggs, data, key)
+            info.have = ok and tonumber(have) or 0
+            info.offer = info.have
+            if Trade.stackAmount > 0 then
+                info.offer = math.min(info.offer, Trade.stackAmount)
+            end
+        end
+    end
+
+    info.text = string.format("own %d  ·  offer %d", info.have, info.offer)
+    if #notes > 0 then
+        info.text = info.text .. "  ·  " .. table.concat(notes, ", ")
+    end
+    return info
+end
+
+-- the offer for one trade, at most Trade.maxPerTrade items
+function Trade.plan()
+    local plan = { ops = {}, items = 0, text = "nothing" }
+    local data = Data.get()
+    if not data then return plan end
+    local slots = math.max(1, Trade.maxPerTrade)
+    local counts = {}
+    for _, id in ipairs(Trade.selectedList()) do
+        if slots <= 0 then break end
+        local info = Trade.inspect(data, id)
+        if info.offer > 0 then
+            if info.kind == "gear" or info.kind == "pet" then
+                for _, itemId in ipairs(info.ids) do
+                    if slots <= 0 then break end
+                    table.insert(plan.ops, { kind = info.kind, id = itemId, label = info.name })
+                    slots = slots - 1
+                    counts[info.kind] = (counts[info.kind] or 0) + 1
+                end
+            elseif info.kind == "char" then
+                local copies = math.min(info.offer, slots)
+                table.insert(plan.ops, { kind = "char", key = info.key, n = copies, label = info.name })
+                slots = slots - copies
+                counts.char = (counts.char or 0) + copies
+            elseif info.kind == "egg" then
+                table.insert(plan.ops, { kind = "egg", key = info.key, n = info.offer, label = info.name })
+                slots = slots - 1
+                counts.egg = (counts.egg or 0) + info.offer
+            end
+        end
+    end
+    local parts = {}
+    for _, entry in ipairs({ { "gear", "gear piece" }, { "pet", "pet" }, { "char", "fighter" }, { "egg", "egg/item" } }) do
+        if counts[entry[1]] then
+            table.insert(parts, plural(counts[entry[1]], entry[2]))
+            plan.items = plan.items + counts[entry[1]]
+        end
+    end
+    plan.text = #parts > 0 and table.concat(parts, ", ") or "nothing"
+    return plan
+end
+
+----------------------------------------------------------------------------------------------------
+-- reading a trade room (shape as used by Noxar: room.you / room.them = { gear, pets, chars, eggs })
+----------------------------------------------------------------------------------------------------
+function Trade.count(side)
+    local total = #(side and side.gear or {}) + #(side and side.pets or {}) + #(side and side.chars or {})
+    for _, egg in ipairs(side and side.eggs or {}) do
+        total = total + (tonumber(egg.n) or 1)
+    end
+    return total
+end
+
+function Trade.describe(side)
+    local parts = {}
+    local function add(count, label)
+        if count > 0 then table.insert(parts, count .. " " .. label) end
+    end
+    add(#(side and side.gear or {}), "gear")
+    add(#(side and side.pets or {}), "pets")
+    add(#(side and side.chars or {}), "fighters")
+    local eggs = 0
+    for _, egg in ipairs(side and side.eggs or {}) do
+        eggs = eggs + (tonumber(egg.n) or 1)
+    end
+    add(eggs, "eggs/items")
+    return #parts > 0 and table.concat(parts, ", ") or "nothing"
+end
+
+function Trade.inRoom(side)
+    local have = {}
+    for _, gear in ipairs(side and side.gear or {}) do
+        have["gear:" .. tostring(gear.id)] = 1
+    end
+    for _, pet in ipairs(side and side.pets or {}) do
+        have["pet:" .. tostring(pet.id)] = 1
+    end
+    for _, id in ipairs(side and side.chars or {}) do
+        have["char:" .. tostring(id)] = (have["char:" .. tostring(id)] or 0) + 1
+    end
+    for _, egg in ipairs(side and side.eggs or {}) do
+        have["egg:" .. tostring(egg.k)] = tonumber(egg.n) or 1
+    end
+    return have
+end
+
+-- is everything on OUR side something we picked (or added ourselves in this room), and not equipped?
+function Trade.cleanOffer(room)
+    local you = room and room.you or {}
+    local data = Data.get()
+    local meta = Game.Meta
+    for _, gear in ipairs(you.gear or {}) do
+        local picked = Trade.added["gear:" .. tostring(gear.id)] or (gear.t and Trade.selected["gear:" .. tostring(gear.t)])
+        if not picked then return false, "your side holds gear you did not pick" end
+        if data and not Trade.includeWorn and meta and type(meta.Wearer) == "function" then
+            local ok, who = pcall(meta.Wearer, data, gear.id)
+            if ok and who ~= nil then return false, "an equipped piece is in your offer" end
+        end
+    end
+    for _, pet in ipairs(you.pets or {}) do
+        local picked = Trade.added["pet:" .. tostring(pet.id)] or (pet.k and Trade.selected["pet:" .. tostring(pet.k)])
+        if not picked then return false, "your side holds a pet you did not pick" end
+        if data and not Trade.includeWorn and pet.id == data.petId then return false, "your equipped pet is in your offer" end
+    end
+    for _, id in ipairs(you.chars or {}) do
+        if not Trade.selected["char:" .. tostring(id)] then return false, "your side holds a fighter you did not pick" end
+    end
+    for _, egg in ipairs(you.eggs or {}) do
+        if not Trade.selected["egg:" .. tostring(egg.k)] then return false, "your side holds an item you did not pick" end
+    end
+    return true
+end
+
+-- may the trade in the room be marked READY? returns ok, reason
+function Trade.judge(room)
+    if not Trade.partnerIsTarget(room) then
+        return false, "the other player is not your target"
+    end
+    local clean, why = Trade.cleanOffer(room)
+    if not clean then
+        return false, why
+    end
+    local give, get = Trade.count(room.you), Trade.count(room.them)
+    if give + get == 0 then
+        return false, "both offers are empty"
+    end
+    if Trade.send and give == 0 and get == 0 then
+        return false, "nothing to offer"
+    end
+    return true, string.format("you give %d, you get %d", give, get)
+end
+
+----------------------------------------------------------------------------------------------------
+-- building and running a trade
+----------------------------------------------------------------------------------------------------
+function Trade.fill()
+    local room = Trade.room
+    if not room or Trade.filling or not Trade.partnerIsTarget(room) then
+        return 0
+    end
+    Trade.filling = true
+    local added, fails = 0, 0
+    pcall(function()
+        local plan = Trade.plan()
+        local have = Trade.inRoom(room.you)
+        for _, op in ipairs(plan.ops) do
+            if fails >= 3 or not Trade.room or not Trade.partnerIsTarget(Trade.room) then break end
+            if op.kind == "gear" or op.kind == "pet" then
+                if not have[op.kind .. ":" .. tostring(op.id)] then
+                    local result = Trade.call("add", op.kind, op.id)
+                    if result and result.ok then
+                        added = added + 1
+                        Trade.added[op.kind .. ":" .. tostring(op.id)] = true
+                    else
+                        fails = fails + 1
+                    end
+                    task.wait(0.3)
+                end
+            elseif op.kind == "char" then
+                local inRoom = have["char:" .. op.key] or 0
+                for copy = inRoom + 1, op.n do
+                    if fails >= 3 or not Trade.room then break end
+                    local result = Trade.call("add", "char", op.key)
+                    if result and result.ok then
+                        added = added + 1
+                    else
+                        fails = fails + 1
+                        break
+                    end
+                    task.wait(0.4)
+                    -- one more copy only if the room really shows another one (unknown how the game stacks them)
+                    local shown = 0
+                    for _, id in ipairs(Trade.room and Trade.room.you and Trade.room.you.chars or {}) do
+                        if id == op.key then shown = shown + 1 end
+                    end
+                    if shown < copy then break end
+                end
+            elseif op.kind == "egg" then
+                local need = op.n - (tonumber(have["egg:" .. op.key]) or 0)
+                if need > 0 then
+                    local result = Trade.call("add", "egg", op.key, need)
+                    if result and result.ok then
+                        added = added + 1
+                    else
+                        fails = fails + 1
+                    end
+                    task.wait(0.3)
+                end
+            end
+        end
+    end)
+    Trade.filling = false
+    if added > 0 then
+        Trade.note = "Added " .. added .. " item(s) to the trade"
+    end
+    return added
+end
+
+function Trade.react()
+    local room = Trade.room
+    if not room or Trade.reacting or room.countdown then return end
+    if not (Trade.send or Trade.accept) then return end
+    if not Trade.partnerIsTarget(room) then
+        Trade.why = "the other player is not your target: ignored"
+        return
+    end
+    Trade.reacting = true
+    pcall(function()
+        if Trade.send and not Trade.offered then
+            Trade.offered = true
+            if Trade.fill() > 0 then
+                return -- the room update that follows decides about READY
+            end
+            room = Trade.room or room
+        end
+        local ok, reason = Trade.judge(room)
+        Trade.why = reason
+        if ok and not room.youReady then
+            Trade.call("ready", true)
+            Trade.note = "Ready (" .. reason .. ")"
+        elseif not ok and room.youReady then
+            Trade.call("ready", false)
+            Trade.note = "Not ready (" .. reason .. ")"
+        end
+    end)
+    Trade.reacting = false
+end
+
+function Trade.record(room)
+    local give, get = Trade.describe(room and room.you), Trade.describe(room and room.them)
+    Trade.done = Trade.done + 1
+    Trade.last = string.format("%s: gave %s, got %s", tostring(room and room.partner or "?"), give, get)
+    Trade.askedAt = os.clock() - 35 -- the next trade (if more is picked) may start soon
+end
+
+function Trade.answer(fromId, yes)
+    return Trade.call(yes and "yes" or "no", fromId)
+end
+
+function Trade.event(kind, payload)
+    payload = type(payload) == "table" and payload or {}
+    if kind == "request" then
+        -- only the target is ever answered. Anyone else gets no reply, no decline, nothing.
+        if Trade.accept and not Trade.room and Trade.isTarget(payload.fromId) then
+            Trade.note = "Accepting " .. tostring(payload.from)
+            task.delay(0.6, function()
+                if Trade.accept and not Trade.room then
+                    Trade.answer(payload.fromId, true)
+                end
+            end)
+        end
+    elseif kind == "open" or kind == "update" then
+        if kind == "open" then
+            Trade.roomId = Trade.roomId + 1
+            Trade.offered = false
+            Trade.added = {}
+            Trade.openedAt = os.clock()
+        end
+        Trade.room = payload
+        Trade.updatedAt = os.clock()
+        task.spawn(Trade.react)
+    elseif kind == "declined" then
+        Trade.note = tostring(payload.by or "They") .. " said no"
+    elseif kind == "done" then
+        Trade.record(Trade.room)
+        Trade.room = nil
+    elseif kind == "closed" or kind == "failed" then
+        Trade.note = tostring(payload.msg or "Trade closed")
+        Trade.room = nil
+    end
+end
+
+-- one look: manage the open room, or (Auto send) ask the target when there is something to offer
+function Trade.step()
+    if not (Trade.send or Trade.accept) then return 5 end
+    if Trade.room then
+        Trade.react()
+        local room = Trade.room
+        if room and not room.countdown and Trade.partnerIsTarget(room) and os.clock() - Trade.updatedAt > 120 then
+            Trade.note = "Cancelled: nothing happened for 120 s"
+            Trade.call("cancel")
+            Trade.room = nil
+        end
+        return 2
+    end
+    if not Trade.send then return 3 end
+    if Trade.targetState ~= "ok" or not Trade.targetId then
+        Trade.note = Trade.targetState == "checking" and "Checking the username..." or "Type your target's username first"
+        return 4
+    end
+    local plan = Trade.plan()
+    if plan.items == 0 then
+        Trade.note = "Nothing to offer yet (see the picked items)"
+        return 5
+    end
+    if os.clock() - Trade.askedAt < 1 then return 3 end
+    if not Players:GetPlayerByUserId(Trade.targetId) then
+        Trade.note = tostring(Trade.targetName) .. " is not in this server"
+        return 5
+    end
+    local result = Trade.call("players")
+    Trade.playersAt = os.clock()
+    if result and result.ok and type(result.list) == "table" then
+        Trade.players = result.list
+    end
+    for _, entry in ipairs(Trade.players) do
+        if tonumber(entry.id) == Trade.targetId or (Trade.targetName and lower(entry.name) == lower(Trade.targetName)) then
+            if entry.locked then
+                Trade.note = tostring(entry.name) .. " is region locked"
+            elseif entry.busy then
+                Trade.note = tostring(entry.name) .. " is already trading"
+            else
+                Trade.askedAt = os.clock()
+                local asked = Trade.call("ask", entry.id)
+                if asked and asked.ok then
+                    Trade.note = "Asked " .. tostring(entry.name) .. " to trade"
+                end
+            end
+            return 3
+        end
+    end
+    Trade.note = tostring(Trade.targetName) .. " is not in the trade list"
+    return 5
+end
+
+function Trade.attach()
+    if Trade.conn then return end
+    local remote = Net.get("TradeEv")
+    if remote and remote:IsA("RemoteEvent") then
+        Trade.conn = connect(remote.OnClientEvent, function(kind, payload)
+            local ok, err = pcall(Trade.event, kind, payload)
+            if not ok then
+                Trade.note = "event error: " .. tostring(err)
+            end
+        end)
+    end
+end
+
+function Trade.detach()
+    local conn = Trade.conn
+    if not conn then return end
+    Trade.conn = nil
+    pcall(function() conn:Disconnect() end)
+    for index, item in ipairs(App.Connections) do
+        if item == conn then
+            table.remove(App.Connections, index)
+            break
+        end
+    end
+end
+
+-- the loop and the event listener only exist while Auto send or Auto accept is on
+function Trade.sync()
+    if Trade.send or Trade.accept then
+        pcall(Trade.attach)
+        startLoop("trade-auto", function(isAlive)
+            while isAlive() do
+                if not Trade.conn then pcall(Trade.attach) end -- the remote may appear late
+                local ok, pause = pcall(Trade.step)
+                sleep(ok and pause or 5, isAlive)
+            end
+        end)
+    else
+        stopLoop("trade-auto")
+        Trade.detach()
+        Trade.note = "Idle"
+    end
+end
+
+function Trade.setSend(on)
+    on = on and true or false
+    if Trade.send == on then return end
+    Trade.send = on
+    Trade.offered = false
+    Trade.sync()
+end
+
+function Trade.setAccept(on)
+    on = on and true or false
+    if Trade.accept == on then return end
+    Trade.accept = on
+    Trade.sync()
+end
+
+function Trade.toggleItem(id)
+    if Trade.selected[id] then
+        Trade.selected[id] = nil
+    else
+        Trade.selected[id] = true
+    end
+end
+
+
 local Save = {
     supported = typeof(writefile) == "function" and typeof(readfile) == "function",
     active = false,   -- supported AND turned on in CONFIG
@@ -1691,11 +2654,20 @@ function Save.load()
         mythics = cleanList(raw.mythics, nil, 30),
         cook = cleanBool(raw.autoCook),
         eat = cleanBool(raw.autoEat),
+        claim = cleanBool(raw.autoClaim),
         food = cleanList(raw.food, nil, 4),
         foodStock = type(raw.foodStock) == "number" and math.clamp(math.floor(raw.foodStock), 0, 9999) or nil,
         hookGems = cleanBool(raw.hookGems),
         hookGear = cleanBool(raw.hookGear),
         hookBag = cleanBool(raw.hookBag),
+        tradeSend = cleanBool(raw.tradeSend),
+        tradeAccept = cleanBool(raw.tradeAccept),
+        tradeTarget = type(raw.tradeTarget) == "string" and #raw.tradeTarget <= 40 and raw.tradeTarget or nil,
+        tradeSel = cleanList(raw.tradeSel, nil, 200),
+        tradeMax = type(raw.tradeMax) == "number" and math.clamp(math.floor(raw.tradeMax), 1, 50) or nil,
+        tradeAmount = type(raw.tradeAmount) == "number" and math.clamp(math.floor(raw.tradeAmount), 0, 100000) or nil,
+        tradeWorn = cleanBool(raw.tradeWorn),
+        tradeKeep = cleanBool(raw.tradeKeep),
         hookUrl = type(raw.hookUrl) == "string" and raw.hookUrl or nil,
         hookMinutes = type(raw.hookMinutes) == "number" and math.clamp(math.floor(raw.hookMinutes), 1, 1440) or nil,
     }
@@ -1716,11 +2688,20 @@ function Save.signature()
         table.concat(Settings.wanted, "\n"),
         tostring(Food.cook),
         tostring(Food.eat),
+        tostring(Claim.on),
         table.concat(Settings.food, "\n"),
         string.format("%.0f", Settings.foodStock),
         tostring(Hook.gemsOn),
         tostring(Hook.gearOn),
         tostring(Hook.bagOn),
+        tostring(Trade.send),
+        tostring(Trade.accept),
+        Trade.target,
+        table.concat(Trade.selectedList(), ","),
+        string.format("%.0f", Trade.maxPerTrade),
+        string.format("%.0f", Trade.stackAmount),
+        tostring(Trade.includeWorn),
+        tostring(Trade.keepStarPets),
         string.format("%.0f", Hook.minutes),
         Hook.url,
     }, "|")
@@ -1752,11 +2733,20 @@ function Save.flush()
             mythics = Settings.wanted,
             autoCook = Food.cook,
             autoEat = Food.eat,
+            autoClaim = Claim.on,
             food = Settings.food,
             foodStock = Settings.foodStock,
             hookGems = Hook.gemsOn,
             hookGear = Hook.gearOn,
             hookBag = Hook.bagOn,
+            tradeSend = Trade.send,
+            tradeAccept = Trade.accept,
+            tradeTarget = Trade.target,
+            tradeSel = Trade.selectedList(),
+            tradeMax = Trade.maxPerTrade,
+            tradeAmount = Trade.stackAmount,
+            tradeWorn = Trade.includeWorn,
+            tradeKeep = Trade.keepStarPets,
             hookUrl = Hook.url,
             hookMinutes = Hook.minutes,
         })
@@ -1882,7 +2872,7 @@ local WIDTH = math.max(240, math.min(300, viewport.X - 20))
 local HEIGHT = math.max(180, math.min(460, viewport.Y - 70))
 local BAR_H = 36
 local TAB_H = 32
-local TAB_NAMES = { "Main", "Summon", "Food", "Discord" }
+local TAB_NAMES = { "Main", "Summon", "Food", "Discord", "Trade" }
 local BUBBLE_SIZE = 44 -- the floating circle shown while the window is minimized
 
 local main = new("Frame", {
@@ -2461,6 +3451,18 @@ end
 if Saved and Saved.hookMinutes then
     Hook.minutes = Saved.hookMinutes
 end
+if Saved then
+    if Saved.tradeMax then Trade.maxPerTrade = Saved.tradeMax end
+    if Saved.tradeAmount then Trade.stackAmount = Saved.tradeAmount end
+    if Saved.tradeWorn ~= nil then Trade.includeWorn = Saved.tradeWorn end
+    if Saved.tradeKeep ~= nil then Trade.keepStarPets = Saved.tradeKeep end
+    for _, id in ipairs(Saved.tradeSel or {}) do
+        Trade.selected[tostring(id)] = true
+    end
+    if Saved.tradeTarget and Saved.tradeTarget ~= "" then
+        Trade.setTarget(Saved.tradeTarget)
+    end
+end
 local savedCounts
 if Saved and Saved.counts then
     savedCounts = {}
@@ -2485,6 +3487,18 @@ if not Fps.supported then
     fpsSwitch.track.BackgroundTransparency = 0.6
     fpsSwitch.hit.Active = false
 end
+
+section("Rewards")
+local claimSwitch = switchRow("Auto claim rewards", "Daily, missions, milestones, offline")
+local claimStatus = makeLabel({
+    Parent = row(30),
+    Size = UDim2.fromScale(1, 1),
+    TextSize = 11,
+    TextColor3 = C.sub,
+    TextWrapped = true,
+    TextYAlignment = Enum.TextYAlignment.Top,
+    Text = Claim.last,
+})
 
 section("Status")
 local uptimeValue = statRow("Uptime")
@@ -2660,6 +3674,301 @@ end)
 section("Status")
 local hookValue = statRow("Discord")
 
+-- Trade: auto send / accept with one player, plus the picker for what to trade
+usePage(5)
+section("Auto trade")
+local tradeSendSwitch = switchRow("Auto send", "Asks your target, offers your picks")
+local tradeAcceptSwitch = switchRow("Auto accept", "Only trades asked by your target")
+
+local tradeNameRow = row(36)
+makeLabel({
+    Parent = tradeNameRow,
+    Size = UDim2.new(0, 74, 1, 0),
+    Font = Enum.Font.GothamBold,
+    TextSize = 14,
+    Text = "Username",
+})
+local tradeNameBox = new("TextBox", {
+    Parent = tradeNameRow,
+    AnchorPoint = Vector2.new(1, 0.5),
+    Position = UDim2.new(1, 0, 0.5, 0),
+    Size = UDim2.new(1, -80, 0, 32),
+    BackgroundColor3 = C.bar,
+    BorderSizePixel = 0,
+    Font = Enum.Font.GothamMedium,
+    TextSize = 12,
+    TextColor3 = C.text,
+    PlaceholderText = "exact Roblox username",
+    PlaceholderColor3 = C.sub,
+    ClearTextOnFocus = false,
+    TextTruncate = Enum.TextTruncate.AtEnd,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    Text = Trade.target,
+})
+new("UICorner", { Parent = tradeNameBox, CornerRadius = UDim.new(0, 8) })
+new("UIPadding", { Parent = tradeNameBox, PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) })
+connect(tradeNameBox.FocusLost, function()
+    Trade.setTarget(tradeNameBox.Text)
+    tradeNameBox.Text = Trade.target
+end)
+local tradeTargetValue = statRow("Target")
+
+section("Safety")
+local tradeWornSwitch = switchRow("Include equipped", "Off: worn gear, pet, last fighter stay")
+local tradeKeepSwitch = switchRow("Keep starred pets", "Starred and shiny pets stay")
+local tradeMaxBox
+tradeMaxBox = numberRow("Max items per trade", Trade.maxPerTrade, function(value)
+    Trade.maxPerTrade = math.max(1, math.min(50, value))
+    if tradeMaxBox then
+        tradeMaxBox.Text = string.format("%.0f", Trade.maxPerTrade)
+    end
+end)
+local tradeAmountBox
+tradeAmountBox = numberRow("Eggs / items (0 = all)", Trade.stackAmount, function(value)
+    Trade.stackAmount = math.min(value, 100000)
+    if tradeAmountBox then
+        tradeAmountBox.Text = string.format("%.0f", Trade.stackAmount)
+    end
+end)
+
+--------------------------------------------------------------------------------------------------
+-- the picker: every item the game can trade, filtered by category / rarity / search
+--------------------------------------------------------------------------------------------------
+section("Pick items")
+local TRADE_TIERS = { ["Any rarity"] = 0, ["Legendary+"] = 3, ["Mythic+"] = 4, ["Secret+"] = 6 }
+local TRADE_SHOWN = 40 -- rows shown at once: search to narrow the list
+local picker = { category = "Gear", minTier = 0, query = "", open = false, results = {}, picked = {}, ready = false, stamp = 0 }
+
+local function newItemRow(parent, nameShare)
+    nameShare = nameShare or 0.58
+    local button = new("TextButton", {
+        Parent = parent,
+        Size = UDim2.new(1, 0, 0, 30),
+        BackgroundColor3 = C.bar,
+        BorderSizePixel = 0,
+        AutoButtonColor = false,
+        Text = "",
+    })
+    new("UICorner", { Parent = button, CornerRadius = UDim.new(0, 8) })
+    local nameLabel = makeLabel({
+        Parent = button,
+        Position = UDim2.fromOffset(10, 0),
+        Size = UDim2.new(nameShare, -10, 1, 0),
+        Font = Enum.Font.GothamMedium,
+        TextTruncate = Enum.TextTruncate.AtEnd,
+        Text = "",
+    })
+    local tagLabel = makeLabel({
+        Parent = button,
+        Position = UDim2.fromScale(nameShare, 0),
+        Size = UDim2.new(1 - nameShare, -10, 1, 0),
+        TextSize = 11,
+        TextColor3 = C.sub,
+        TextXAlignment = Enum.TextXAlignment.Right,
+        TextTruncate = Enum.TextTruncate.AtEnd,
+        Text = "",
+    })
+    return { button = button, name = nameLabel, tag = tagLabel }
+end
+
+-- a row that grows with its children (the lists below)
+local function autoRow()
+    cur.order = cur.order + 1
+    local frame = new("Frame", {
+        Parent = cur.frame,
+        BackgroundTransparency = 1,
+        Size = UDim2.new(1, 0, 0, 0),
+        AutomaticSize = Enum.AutomaticSize.Y,
+        LayoutOrder = cur.order,
+    })
+    new("UIListLayout", { Parent = frame, Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder })
+    return frame
+end
+
+local drawResults, drawPicked
+
+local tradeCategoryGroup = chipGroup("Category", Trade.CATEGORIES, { picker.category }, 2, function(list)
+    picker.category = list[1] or "Gear"
+    if picker.ready then pcall(drawResults) end
+end)
+local tradeTierGroup = chipGroup("Rarity", { "Any rarity", "Legendary+", "Mythic+", "Secret+" }, { "Any rarity" }, 2, function(list)
+    picker.minTier = TRADE_TIERS[list[1] or "Any rarity"] or 0
+    if picker.ready then pcall(drawResults) end
+end)
+
+local tradeSearchRow = row(36)
+makeLabel({
+    Parent = tradeSearchRow,
+    Size = UDim2.new(0, 74, 1, 0),
+    Font = Enum.Font.GothamBold,
+    TextSize = 14,
+    Text = "Search",
+})
+local tradeSearchBox = new("TextBox", {
+    Parent = tradeSearchRow,
+    AnchorPoint = Vector2.new(1, 0.5),
+    Position = UDim2.new(1, 0, 0.5, 0),
+    Size = UDim2.new(1, -80, 0, 32),
+    BackgroundColor3 = C.bar,
+    BorderSizePixel = 0,
+    Font = Enum.Font.GothamMedium,
+    TextSize = 12,
+    TextColor3 = C.text,
+    PlaceholderText = "part of an item name",
+    PlaceholderColor3 = C.sub,
+    ClearTextOnFocus = false,
+    TextTruncate = Enum.TextTruncate.AtEnd,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    Text = "",
+})
+new("UICorner", { Parent = tradeSearchBox, CornerRadius = UDim.new(0, 8) })
+new("UIPadding", { Parent = tradeSearchBox, PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) })
+connect(tradeSearchBox:GetPropertyChangedSignal("Text"), function()
+    picker.query = tradeSearchBox.Text
+    picker.stamp = picker.stamp + 1
+    local stamp = picker.stamp
+    task.delay(0.3, function()
+        if stamp == picker.stamp and picker.ready then pcall(drawResults) end
+    end)
+end)
+
+local tradeResultsRow = row(34)
+local tradeResultsHeader = new("TextButton", {
+    Parent = tradeResultsRow,
+    Size = UDim2.new(1, 0, 0, 34),
+    BackgroundColor3 = C.bar,
+    BorderSizePixel = 0,
+    AutoButtonColor = false,
+    Font = Enum.Font.GothamBold,
+    TextSize = 12,
+    TextColor3 = C.text,
+    Text = "Show the list",
+})
+new("UICorner", { Parent = tradeResultsHeader, CornerRadius = UDim.new(0, 8) })
+local tradeResultsBox = autoRow()
+tradeResultsBox.Visible = false
+local tradeMoreLabel = makeLabel({
+    Parent = tradeResultsBox,
+    Size = UDim2.new(1, 0, 0, 16),
+    LayoutOrder = 1000,
+    TextSize = 11,
+    TextColor3 = C.sub,
+    Text = "",
+})
+
+function drawResults()
+    local matches = {}
+    local query = string.lower(picker.query or "")
+    for _, entry in ipairs(Trade.catalog) do
+        if entry.group == picker.category and entry.tier >= picker.minTier
+            and (query == "" or string.find(string.lower(entry.name), query, 1, true) or string.find(string.lower(entry.key), query, 1, true)) then
+            table.insert(matches, entry)
+        end
+    end
+    picker.total = #matches
+    for index = 1, math.max(#picker.results, math.min(#matches, TRADE_SHOWN)) do
+        local slot = picker.results[index]
+        local entry = matches[index]
+        if index > TRADE_SHOWN then entry = nil end
+        if entry and not slot then
+            slot = newItemRow(tradeResultsBox)
+            slot.button.LayoutOrder = index
+            connect(slot.button.Activated, function()
+                if slot.entry then
+                    Trade.toggleItem(slot.entry.id)
+                    pcall(drawResults)
+                    pcall(drawPicked)
+                end
+            end)
+            picker.results[index] = slot
+        end
+        if slot then
+            slot.entry = entry
+            slot.button.Visible = entry ~= nil
+            if entry then
+                local on = Trade.selected[entry.id] == true
+                slot.name.Text = entry.name
+                slot.tag.Text = entry.tag
+                slot.button.BackgroundColor3 = on and C.on or C.bar
+                slot.name.TextColor3 = on and C.dark or C.text
+                slot.tag.TextColor3 = on and C.dark or C.sub
+            end
+        end
+    end
+    if not Trade.catalogReady then
+        tradeMoreLabel.Text = "Loading the game's item list..."
+    elseif #matches == 0 then
+        tradeMoreLabel.Text = "No items match"
+    elseif #matches > TRADE_SHOWN then
+        tradeMoreLabel.Text = string.format("Showing %d of %d  ·  search to narrow the list", TRADE_SHOWN, #matches)
+    else
+        tradeMoreLabel.Text = string.format("%d item%s", #matches, #matches == 1 and "" or "s")
+    end
+    tradeResultsHeader.Text = picker.open and "Hide the list" or string.format("Show the list  (%d)", #matches)
+end
+
+connect(tradeResultsHeader.Activated, function()
+    picker.open = not picker.open
+    tradeResultsBox.Visible = picker.open
+    pcall(drawResults)
+end)
+
+section("Picked items")
+local tradePickedBox = autoRow()
+local tradePickedEmpty = makeLabel({
+    Parent = tradePickedBox,
+    Size = UDim2.new(1, 0, 0, 18),
+    TextSize = 11,
+    TextColor3 = C.sub,
+    Text = "Nothing picked yet. Open the list above and tap items.",
+})
+
+function drawPicked()
+    local ids = Trade.selectedList()
+    tradePickedEmpty.Visible = #ids == 0
+    for index = 1, math.max(#picker.picked, #ids) do
+        local slot = picker.picked[index]
+        local id = ids[index]
+        if id and not slot then
+            slot = newItemRow(tradePickedBox, 0.38)
+            slot.button.LayoutOrder = index
+            connect(slot.button.Activated, function()
+                if slot.id then
+                    Trade.toggleItem(slot.id) -- tap a picked item to remove it
+                    pcall(drawPicked)
+                    pcall(drawResults)
+                end
+            end)
+            picker.picked[index] = slot
+        end
+        if slot then
+            slot.id = id
+            slot.button.Visible = id ~= nil
+            if id then
+                slot.name.Text = Trade.nameOf(id)
+                slot.tag.Text = ""
+            end
+        end
+    end
+end
+
+section("Status")
+local tradePickedValue = statRow("Picked")
+local tradeStateValue = statRow("State")
+local tradePlanValue = statRow("Next offer")
+local tradeDoneValue = statRow("Trades done")
+local tradeNote = makeLabel({
+    Parent = row(46),
+    Size = UDim2.fromScale(1, 1),
+    TextSize = 11,
+    TextColor3 = C.sub,
+    TextWrapped = true,
+    TextYAlignment = Enum.TextYAlignment.Top,
+    Text = "",
+})
+picker.ready = true
+drawPicked()
+
 local function syncSwitches()
     afkSwitch.draw(Afk.enabled)
     fpsSwitch.draw(Fps.enabled)
@@ -2668,21 +3977,28 @@ local function syncSwitches()
     gateSwitch.draw(Settings.gate)
     cookSwitch.draw(Food.cook)
     eatSwitch.draw(Food.eat)
+    claimSwitch.draw(Claim.on)
     hookGemSwitch.draw(Hook.gemsOn)
     hookGearSwitch.draw(Hook.gearOn)
     hookBagSwitch.draw(Hook.bagOn)
+    tradeSendSwitch.draw(Trade.send)
+    tradeAcceptSwitch.draw(Trade.accept)
+    tradeWornSwitch.draw(Trade.includeWorn)
+    tradeKeepSwitch.draw(Trade.keepStarPets)
     tween(dot, { BackgroundColor3 = Afk.enabled and C.on or C.off })
     bubbleDot.BackgroundColor3 = Afk.enabled and C.on or C.off
     -- the dots on the tab names: is anything switched on in that tab?
-    Tabs.mark(1, Afk.enabled or Fps.enabled)
+    Tabs.mark(1, Afk.enabled or Fps.enabled or Claim.on)
     Tabs.mark(2, Summon.auto or Summon.free)
     Tabs.mark(3, Food.cook or Food.eat)
     Tabs.mark(4, Hook.gemsOn or Hook.gearOn or Hook.bagOn)
+    Tabs.mark(5, Trade.send or Trade.accept)
 end
 
 -- Only the open tab is updated (the others are not on screen), one small function per tab.
 local function refreshMain()
     setText(uptimeValue, formatTime(os.clock() - App.startedAt))
+    setText(claimStatus, Claim.statusText())
 
     if Afk.nudges == 0 then
         setText(nudgeValue, "0")
@@ -2777,7 +4093,47 @@ local function refreshDiscord()
     end)
 end
 
-local refreshers = { refreshMain, refreshSummon, refreshFood, refreshDiscord }
+local function refreshTrade()
+    if Trade.catalogReady and not picker.drawnCatalog then
+        picker.drawnCatalog = true -- the item list arrived after the window was built
+        pcall(drawResults)
+        pcall(drawPicked)
+    end
+    local state = Trade.targetState
+    if state == "ok" then
+        local inServer = Players:GetPlayerByUserId(Trade.targetId) ~= nil
+        setText(tradeTargetValue, string.format("%s  ·  %s", tostring(Trade.targetName), inServer and "in this server" or "not in this server"), inServer and C.on or C.warn)
+    elseif state == "checking" then
+        setText(tradeTargetValue, "checking...", C.sub)
+    elseif state == "not found" then
+        setText(tradeTargetValue, "username not found", C.warn)
+    elseif state == "you" then
+        setText(tradeTargetValue, "that is your own account", C.warn)
+    else
+        setText(tradeTargetValue, "-", C.sub)
+    end
+    setText(tradePickedValue, tostring(#Trade.selectedList()))
+    local room = Trade.room
+    if room then
+        local mine = Trade.partnerIsTarget(room)
+        setText(tradeStateValue, mine and ("Trading with " .. tostring(room.partner)) or "Another trade: ignored", mine and C.on or C.sub)
+    elseif Trade.send or Trade.accept then
+        setText(tradeStateValue, "Waiting", C.on)
+    else
+        setText(tradeStateValue, "Off", C.sub)
+    end
+    local data = Data.get()
+    setText(tradePlanValue, Trade.plan().text)
+    setText(tradeDoneValue, tostring(Trade.done))
+    tradeNote.Text = tostring(Trade.note) .. "\n" .. tostring(Trade.why) .. "\nLast: " .. tostring(Trade.last)
+    for _, slot in ipairs(picker.picked) do
+        if slot.id and slot.button.Visible then
+            slot.tag.Text = Trade.inspect(data, slot.id).text
+        end
+    end
+end
+
+local refreshers = { refreshMain, refreshSummon, refreshFood, refreshDiscord, refreshTrade }
 
 local function refresh()
     local update = refreshers[Tabs.active]
@@ -2821,6 +4177,12 @@ connect(gateSwitch.hit.Activated, function()
     syncSwitches()
 end)
 
+connect(claimSwitch.hit.Activated, function()
+    Claim.setOn(not Claim.on)
+    syncSwitches()
+    refresh()
+end)
+
 connect(cookSwitch.hit.Activated, function()
     Food.setCook(not Food.cook)
     syncSwitches()
@@ -2843,6 +4205,26 @@ end)
 
 connect(hookBagSwitch.hit.Activated, function()
     Hook.setBag(not Hook.bagOn)
+    syncSwitches()
+end)
+
+connect(tradeSendSwitch.hit.Activated, function()
+    Trade.setSend(not Trade.send)
+    syncSwitches()
+end)
+
+connect(tradeAcceptSwitch.hit.Activated, function()
+    Trade.setAccept(not Trade.accept)
+    syncSwitches()
+end)
+
+connect(tradeWornSwitch.hit.Activated, function()
+    Trade.includeWorn = not Trade.includeWorn
+    syncSwitches()
+end)
+
+connect(tradeKeepSwitch.hit.Activated, function()
+    Trade.keepStarPets = not Trade.keepStarPets
     syncSwitches()
 end)
 
@@ -3040,8 +4422,12 @@ startLoop("init", function(isAlive)
     Game.defsReady = true
     Game.Ramen = requireGame("Shared.Ramen")
     Game.ramenReady = true
+    Game.Meta = requireGame("Shared.Meta")
+    Game.metaReady = true
     Game.Equip = requireGame("Shared.Equip") -- gear names and sets (tables only, for the Discord messages)
     Game.Raid = requireGame("Shared.Raid")   -- raid boss names
+    Game.Pets = requireGame("Shared.Pets")   -- pets, eggs and bag items (the Trade tab's item list)
+    pcall(Trade.buildCatalog)
     Data.resolve(isAlive)
 end)
 
@@ -3141,6 +4527,9 @@ end
 if pick(Saved and Saved.eat, CONFIG.EatAutoStart) then
     Food.setEat(true)
 end
+if pick(Saved and Saved.claim, CONFIG.ClaimAutoStart) then
+    Claim.setOn(true)
+end
 if pick(Saved and Saved.hookGems, false) then
     Hook.setGems(true)
 end
@@ -3149,6 +4538,12 @@ if pick(Saved and Saved.hookBag, false) then
 end
 if pick(Saved and Saved.hookGear, false) then
     Hook.setGear(true)
+end
+if pick(Saved and Saved.tradeSend, false) then
+    Trade.setSend(true)
+end
+if pick(Saved and Saved.tradeAccept, false) then
+    Trade.setAccept(true)
 end
 
 -- Discord: one loop watches your data, one loop sends. Both are idle (one wake-up a second) when there is nothing to do.
