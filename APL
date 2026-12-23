@@ -2879,6 +2879,227 @@ function Trade.toggleItem(id)
 end
 
 
+--========================--
+-- Modes: Boss Rush + team slots --
+--========================--
+-- Checked in a spy log of the real game:
+--   * Boss Rush start : Remotes.Rush:InvokeServer("start", rushId)          -> { ok = true }
+--   * after each boss : Battle "rushwin" { idx, of, rec... }  -> Rush:InvokeServer("continue")
+--   * the end         : Battle "rushend" { result, reached, of... } -> Rush:InvokeServer("leave") goes back to Infinite
+--   * team slot       : Remotes.TeamSlot:FireServer(slot, nil, lineup), lineup = data.teams[slot]
+--   * what is running : Battle "state" has a "rush" table in a Boss Rush, a "raid" table in a raid, neither in Infinite
+-- NOT seen in the log (taken from another script, so watch the status line): "quit" after the last boss,
+-- and Shared.BossRush.RestLeft for the cooldown.
+-- Nothing polls the game: the Battle messages drive a rush, one slow loop only starts the next one.
+local Modes = { slots = { infinite = 0, rush = 0 } } -- 0 = leave the team alone
+
+function Modes.slotMax()
+    return math.max(1, math.floor(tonumber(Game.Defs and Game.Defs.TeamSlots) or 5))
+end
+
+function Modes.clampSlot(value)
+    return math.clamp(math.floor(tonumber(value) or 0), 0, Modes.slotMax())
+end
+
+-- switches the team the way the game's own team screen does. true = the slot is in use (or 0 = nothing to do)
+function Modes.useSlot(slot)
+    slot = tonumber(slot)
+    if not slot or slot < 1 then return true end
+    local data = Data.get()
+    if not data then return false end
+    if tonumber(data.teamSlot) == slot then return true end
+    local lineup = type(data.teams) == "table" and data.teams[slot]
+    local remote = Net.get("TeamSlot")
+    if type(lineup) ~= "table" or #lineup == 0 or not (remote and remote:IsA("RemoteEvent")) then
+        return false -- an empty slot, or no such remote
+    end
+    remote:FireServer(slot, nil, lineup)
+    local untilAt = os.clock() + 3
+    while App.alive and os.clock() < untilAt do
+        task.wait(0.3)
+        local fresh = Data.get()
+        if fresh and tonumber(fresh.teamSlot) == slot then
+            return true
+        end
+    end
+    return false
+end
+
+local Rush = {
+    on = false,
+    id = "bijuu",       -- the rush to run (the one seen in the log); the list is filled from the game's own data
+    active = false,     -- a Boss Rush is running right now
+    activeAt = 0,
+    waitUntil = 0,      -- after a refusal: do not ask again before this time
+    runs = 0,
+    last = "Auto Boss Rush is off",
+    conn = nil,
+}
+
+-- Shared.BossRush is loaded once, in the background
+function Rush.module()
+    if Game.rushState == nil then
+        Game.rushState = "loading"
+        task.spawn(function()
+            Game.BossRush = requireGame("Shared.BossRush")
+            Game.rushState = "done"
+        end)
+    end
+    return Game.rushState == "done", Game.BossRush
+end
+
+-- adds the game's rushes to the pick list (names come from the game)
+function Rush.populate()
+    for _ = 1, 40 do
+        if not App.alive then return end
+        local ready, module = Rush.module()
+        if ready then
+            if Rush.group and module and type(module.Rushes) == "table" then
+                for _, def in ipairs(module.Rushes) do
+                    if type(def) == "table" and def.id then
+                        Rush.group.add(tostring(def.id), tostring(def.name or def.id))
+                    end
+                end
+            end
+            return
+        end
+        task.wait(0.5)
+    end
+end
+
+function Rush.cooldownLeft(data, module)
+    if not (module and type(module.RestLeft) == "function") then return 0 end
+    local now = Summon.serverNow(Game.Defs) or os.time()
+    local ok, left = pcall(module.RestLeft, tonumber(data.rushClearAt) or 0, now)
+    return ok and tonumber(left) or 0
+end
+
+-- after a boss: keep going. After the last one: bank it ("quit"), and if that is refused, just continue.
+function Rush.answer(info)
+    if not Rush.on then return end
+    local remote = Net.get("Rush")
+    if not (remote and remote:IsA("RemoteFunction")) then return end
+    local index, total = tonumber(info.idx) or 0, tonumber(info.of) or 0
+    local verb = (total > 0 and index >= total) and "quit" or "continue"
+    local result = Net.invoke(remote, 8, verb)
+    if verb == "quit" and not (result and result.ok) then
+        Net.invoke(remote, 8, "continue")
+    end
+    Rush.last = string.format("Boss %d of %d cleared", index, total)
+end
+
+-- the rush is over (won or lost): leave, which puts you back in Infinite, and go back to the Infinite team
+function Rush.finish(info)
+    if not Rush.on then return end
+    task.wait(0.5)
+    local remote = Net.get("Rush")
+    if remote and remote:IsA("RemoteFunction") then
+        Net.invoke(remote, 8, "leave")
+    end
+    Rush.active = false
+    Rush.waitUntil = os.clock() + 3
+    Rush.last = string.format("Rush over (%s, boss %s of %s). Back in Infinite",
+        tostring(info.result or "?"), tostring(info.reached or "?"), tostring(info.of or "?"))
+    Modes.useSlot(Modes.slots.infinite)
+end
+
+function Rush.attach()
+    if Rush.conn then return end
+    local remote = Net.get("Battle")
+    if not (remote and remote:IsA("RemoteEvent")) then return end
+    Rush.conn = connect(remote.OnClientEvent, function(kind, payload)
+        if type(payload) ~= "table" then return end
+        if kind == "state" then
+            local inRush = payload.rush ~= nil
+            if inRush and not Rush.active then
+                Rush.activeAt = os.clock()
+            end
+            Rush.active = inRush
+        elseif kind == "rushwin" then
+            task.spawn(Rush.answer, payload)
+        elseif kind == "rushend" then
+            task.spawn(Rush.finish, payload)
+        end
+    end)
+end
+
+function Rush.detach()
+    if Rush.conn then
+        pcall(function() Rush.conn:Disconnect() end)
+        Rush.conn = nil
+    end
+end
+
+-- the one slow loop: starts the next rush when none is running and the cooldown is over. returns seconds to sleep
+function Rush.step()
+    if Rush.active then
+        if os.clock() - Rush.activeAt < 900 then return 3 end
+        Rush.active = false -- a rush never takes 15 minutes: the end message was missed
+    end
+    if os.clock() < Rush.waitUntil then return 2 end
+    local ready, module = Rush.module()
+    if not ready then
+        Rush.last = "Loading the game's rush list"
+        return 1
+    end
+    local data = Data.get()
+    if not data then
+        Rush.last = "Waiting for your account data"
+        return 5
+    end
+    local left = Rush.cooldownLeft(data, module)
+    if left > 0 then
+        Rush.last = "Cooldown: next rush in " .. formatTime(left)
+        return math.clamp(left, 2, 30)
+    end
+    local remote = Net.get("Rush")
+    if not (remote and remote:IsA("RemoteFunction")) then
+        Rush.last = "No Rush remote found"
+        return 30
+    end
+    local switched = Modes.useSlot(Modes.slots.rush)
+    local result, message = Net.invoke(remote, 8, "start", Rush.id)
+    if result and result.ok then
+        Rush.active, Rush.activeAt, Rush.runs = true, os.clock(), Rush.runs + 1
+        Rush.last = switched and "Boss Rush started" or "Boss Rush started (team slot not switched)"
+        return 3
+    end
+    Rush.last = "Boss Rush: " .. tostring((result and result.msg) or message or "refused")
+    Rush.waitUntil = os.clock() + 60
+    Modes.useSlot(Modes.slots.infinite)
+    return 5
+end
+
+function Rush.setOn(on)
+    on = on and true or false
+    if Rush.on == on then return end
+    Rush.on = on
+    stopLoop("rush")
+    if not on then
+        Rush.detach()
+        Rush.active = false
+        Rush.last = "Auto Boss Rush is off"
+        return
+    end
+    Rush.last = "Auto Boss Rush is on"
+    pcall(Rush.attach)
+    startLoop("rush", function(isAlive)
+        while isAlive() and Rush.on do
+            local ok, pause = pcall(Rush.step)
+            if not ok then
+                Rush.last = "Error: " .. tostring(pause)
+                pause = 10
+            end
+            sleep(tonumber(pause) or 5, isAlive)
+        end
+    end)
+end
+
+function Rush.statusText()
+    return string.format("%s  |  rushes started: %d", Rush.last, Rush.runs)
+end
+
+
 local Save = {
     supported = typeof(writefile) == "function" and typeof(readfile) == "function",
     active = false,   -- supported AND turned on in CONFIG
@@ -2943,6 +3164,10 @@ function Save.load()
         eat = cleanBool(raw.autoEat),
         claim = cleanBool(raw.autoClaim),
         replay = cleanBool(raw.autoReplay), -- REPLAY
+        rush = cleanBool(raw.autoRush),
+        rushId = type(raw.rushId) == "string" and #raw.rushId <= 40 and raw.rushId or nil,
+        slotInfinite = type(raw.slotInfinite) == "number" and math.clamp(math.floor(raw.slotInfinite), 0, 9) or nil,
+        slotRush = type(raw.slotRush) == "number" and math.clamp(math.floor(raw.slotRush), 0, 9) or nil,
         food = cleanList(raw.food, nil, 4),
         foodStock = type(raw.foodStock) == "number" and math.clamp(math.floor(raw.foodStock), 0, 9999) or nil,
         hookGems = cleanBool(raw.hookGems),
@@ -2978,6 +3203,10 @@ function Save.signature()
         tostring(Food.eat),
         tostring(Claim.on),
         tostring(Replay.on), -- REPLAY
+        tostring(Rush.on),
+        Rush.id,
+        tostring(Modes.slots.infinite),
+        tostring(Modes.slots.rush),
         table.concat(Settings.food, "\n"),
         string.format("%.0f", Settings.foodStock),
         tostring(Hook.gemsOn),
@@ -3024,6 +3253,10 @@ function Save.flush()
             autoEat = Food.eat,
             autoClaim = Claim.on,
             autoReplay = Replay.on, -- REPLAY
+            autoRush = Rush.on,
+            rushId = Rush.id,
+            slotInfinite = Modes.slots.infinite,
+            slotRush = Modes.slots.rush,
             food = Settings.food,
             foodStock = Settings.foodStock,
             hookGems = Hook.gemsOn,
@@ -3162,7 +3395,7 @@ local WIDTH = math.max(240, math.min(300, viewport.X - 20))
 local HEIGHT = math.max(180, math.min(460, viewport.Y - 70))
 local BAR_H = 36
 local TAB_H = 32
-local TAB_NAMES = { "Main", "Summon", "Food", "Discord", "Trade" }
+local TAB_NAMES = { "Main", "Summon", "Food", "Discord", "Trade", "Modes" }
 local BUBBLE_SIZE = 44 -- the floating circle shown while the window is minimized
 
 local main = new("Frame", {
@@ -3729,6 +3962,11 @@ end
 if Saved and Saved.reserve then
     Settings.reserve = Saved.reserve
 end
+if Saved then
+    if Saved.rushId then Rush.id = Saved.rushId end
+    if Saved.slotInfinite then Modes.slots.infinite = Saved.slotInfinite end
+    if Saved.slotRush then Modes.slots.rush = Saved.slotRush end
+end
 if Saved and Saved.gate ~= nil then
     Settings.gate = Saved.gate
 end
@@ -4272,6 +4510,35 @@ local tradeNote = makeLabel({
 picker.ready = true
 drawPicked()
 
+-- Modes: Boss Rush and team slots
+usePage(6)
+section("Boss Rush")
+Rush.ui = switchRow("Auto Boss Rush", "Clears the picked rush, then back to Infinite")
+Rush.group = chipGroup("Boss Rush", { "bijuu" }, { Rush.id }, 1, function(list)
+    if list[1] then Rush.id = list[1] end
+end)
+Rush.status = makeLabel({
+    Parent = row(30),
+    Size = UDim2.fromScale(1, 1),
+    TextSize = 11,
+    TextColor3 = C.sub,
+    TextWrapped = true,
+    TextYAlignment = Enum.TextYAlignment.Top,
+    Text = Rush.last,
+})
+
+section("Team slots (0 = leave the team alone)")
+local slotInfiniteBox
+slotInfiniteBox = numberRow("Infinite team slot", Modes.slots.infinite, function(value)
+    Modes.slots.infinite = Modes.clampSlot(value)
+    slotInfiniteBox.Text = tostring(Modes.slots.infinite)
+end)
+local slotRushBox
+slotRushBox = numberRow("Boss Rush team slot", Modes.slots.rush, function(value)
+    Modes.slots.rush = Modes.clampSlot(value)
+    slotRushBox.Text = tostring(Modes.slots.rush)
+end)
+
 local function syncSwitches()
     afkSwitch.draw(Afk.enabled)
     fpsSwitch.draw(Fps.enabled)
@@ -4282,6 +4549,7 @@ local function syncSwitches()
     eatSwitch.draw(Food.eat)
     claimSwitch.draw(Claim.on)
     Replay.ui.draw(Replay.on) -- REPLAY
+    Rush.ui.draw(Rush.on)
     hookGemSwitch.draw(Hook.gemsOn)
     hookGearSwitch.draw(Hook.gearOn)
     hookBagSwitch.draw(Hook.bagOn)
@@ -4297,6 +4565,7 @@ local function syncSwitches()
     Tabs.mark(3, Food.cook or Food.eat)
     Tabs.mark(4, Hook.gemsOn or Hook.gearOn or Hook.bagOn)
     Tabs.mark(5, Trade.send or Trade.accept)
+    Tabs.mark(6, Rush.on)
 end
 
 -- Only the open tab is updated (the others are not on screen), one small function per tab.
@@ -4438,7 +4707,11 @@ local function refreshTrade()
     end
 end
 
-local refreshers = { refreshMain, refreshSummon, refreshFood, refreshDiscord, refreshTrade }
+local function refreshModes()
+    setText(Rush.status, Rush.statusText())
+end
+
+local refreshers = { refreshMain, refreshSummon, refreshFood, refreshDiscord, refreshTrade, refreshModes }
 
 local function refresh()
     local update = refreshers[Tabs.active]
@@ -4491,6 +4764,12 @@ end)
 -- REPLAY
 connect(Replay.ui.hit.Activated, function()
     Replay.setOn(not Replay.on)
+    syncSwitches()
+    refresh()
+end)
+
+connect(Rush.ui.hit.Activated, function()
+    Rush.setOn(not Rush.on)
     syncSwitches()
     refresh()
 end)
@@ -4844,6 +5123,10 @@ if pick(Saved and Saved.claim, CONFIG.ClaimAutoStart) then
 end
 if pick(Saved and Saved.replay, CONFIG.ReplayAutoStart) then -- REPLAY
     Replay.setOn(true)
+end
+task.spawn(Rush.populate) -- fills the rush list once the game's module is loaded
+if pick(Saved and Saved.rush, false) then
+    Rush.setOn(true)
 end
 if pick(Saved and Saved.hookGems, false) then
     Hook.setGems(true)
