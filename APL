@@ -145,6 +145,18 @@ local function connect(signal, fn)
     return connection
 end
 
+-- disconnects one connection and forgets it, so switching a feature on and off again never piles up dead entries
+local function disconnect(connection)
+    if not connection then return end
+    pcall(function() connection:Disconnect() end)
+    for index, item in ipairs(App.Connections) do
+        if item == connection then
+            table.remove(App.Connections, index)
+            break
+        end
+    end
+end
+
 --========================--
 -- Helpers                --
 --========================--
@@ -2982,7 +2994,9 @@ function Resume.observe(kind, payload)
     if type(story) == "table" then
         local stage, diff = tonumber(story.stage), tonumber(story.diff)
         if stage and diff then
-            Resume.story = { stage = stage, diff = diff }
+            local current = Resume.story or {}
+            current.stage, current.diff = stage, diff
+            Resume.story = current
         end
     end
 end
@@ -3265,10 +3279,8 @@ function Rush.attach()
 end
 
 function Rush.detach()
-    if Rush.conn then
-        pcall(function() Rush.conn:Disconnect() end)
-        Rush.conn = nil
-    end
+    disconnect(Rush.conn)
+    Rush.conn = nil
 end
 
 -- the one slow loop: starts the next rush when none is running and the cooldown is over. returns seconds to sleep
@@ -4035,10 +4047,8 @@ function Raid.attach()
 end
 
 function Raid.detach()
-    if Raid.conn then
-        pcall(function() Raid.conn:Disconnect() end)
-        Raid.conn = nil
-    end
+    disconnect(Raid.conn)
+    Raid.conn = nil
 end
 
 -- the one slow loop: starts a raid when none is running. returns seconds to sleep
@@ -4131,6 +4141,98 @@ function Raid.statusText()
 end
 
 
+--========================--
+-- Story: replay a stage the moment it ends --
+--========================--
+-- Checked in a spy log: Battle "storyend" { stage, diff, win, nextStage, nextDiff... } ends a stage, and
+-- Story:InvokeServer("start", stage, diff) starts one and answers { ok = true, stage, diff }.
+-- The game's own auto waits about 5 seconds ("AUTO: REPLAY IN 4"); this starts the next run right away instead.
+-- NOT in the log (taken from another script): Setting "storyAuto". It is turned off while this is on, so the game's own
+-- countdown cannot start a second run, and put back the way it was when this is turned off.
+-- It only reacts to a stage ending: it never pulls the account out of another mode. Boss Rush comes first.
+local Story = {
+    on = false, mode = "repeat",   -- "repeat" the same stage, or "next" go on to the next stage
+    runs = 0, busy = false, conn = nil, prevAuto = nil,
+    last = "Auto Story replay is off",
+}
+
+function Story.finish(info)
+    if not Story.on or Story.busy then return end
+    if Rush.on and (Rush.active or Rush.ready or Resume.busy) then
+        Story.last = "Waiting for Boss Rush"
+        return
+    end
+    local stage, diff = tonumber(info.stage), tonumber(info.diff)
+    local pickStage, pickDiff = stage, diff
+    if Story.mode == "next" and info.win and tonumber(info.nextStage) and tonumber(info.nextDiff) then
+        pickStage, pickDiff = tonumber(info.nextStage), tonumber(info.nextDiff)
+    end
+    if not (pickStage and pickDiff) then return end
+    Story.busy = true
+    task.wait(0.3) -- the server needs a moment to close the stage
+    local remote = Net.get("Story")
+    local started, reason = false, "no Story remote"
+    if remote and remote:IsA("RemoteFunction") then
+        for attempt = 1, 3 do
+            if not (Story.on and App.alive) then break end
+            local result, message = Net.invoke(remote, 8, "start", pickStage, pickDiff)
+            if result and result.ok then
+                started = true
+                break
+            end
+            reason = tostring((result and result.msg) or message or "refused")
+            if attempt == 1 and stage and diff and (pickStage ~= stage or pickDiff ~= diff) then
+                pickStage, pickDiff = stage, diff -- the next stage is not open: repeat this one
+            end
+            task.wait(1)
+        end
+    end
+    if started then
+        Story.runs = Story.runs + 1
+        Story.last = string.format("Stage %d (difficulty %d) started", pickStage, pickDiff)
+    else
+        Story.last = "Story: " .. reason .. ". Stopped after 3 tries"
+    end
+    Story.busy = false
+end
+
+function Story.setOn(on)
+    on = on and true or false
+    if Story.on == on then return end
+    Story.on = on
+    if on then
+        local data = Data.get()
+        Story.prevAuto = data and data.storyAuto
+        Modes.setting("storyAuto", false)
+        Story.last = "Auto Story replay is on"
+        if not Story.conn then
+            local remote = Net.get("Battle")
+            if remote and remote:IsA("RemoteEvent") then
+                Story.conn = connect(remote.OnClientEvent, function(kind, payload)
+                    if kind == "storyend" and type(payload) == "table" then
+                        task.spawn(Story.finish, payload)
+                    end
+                end)
+            end
+        end
+        return
+    end
+    disconnect(Story.conn)
+    Story.conn = nil
+    if Story.prevAuto ~= nil then
+        Modes.setting("storyAuto", Story.prevAuto)
+    end
+    Story.last = "Auto Story replay is off"
+end
+
+function Story.statusText()
+    return string.format("%s  |  runs started: %d", Story.last, Story.runs)
+end
+
+-- where the floating circle sits (and where the window opens): remembered when you drag it
+local Ui = { bubbleX = 10, bubbleY = 64 } -- 64: just below Roblox's own buttons in the top-left corner
+
+
 local Save = {
     supported = typeof(writefile) == "function" and typeof(readfile) == "function",
     active = false,   -- supported AND turned on in CONFIG
@@ -4211,6 +4313,10 @@ function Save.load()
         crestManual = cleanBool(raw.crestManual),
         crestUpgrade = cleanBool(raw.crestUpgrade),
         resume = cleanBool(raw.resume),
+        storyReplay = cleanBool(raw.autoStoryReplay),
+        storyMode = (raw.storyMode == "repeat" or raw.storyMode == "next") and raw.storyMode or nil,
+        bubbleX = type(raw.bubbleX) == "number" and math.clamp(math.floor(raw.bubbleX), 0, 5000) or nil,
+        bubbleY = type(raw.bubbleY) == "number" and math.clamp(math.floor(raw.bubbleY), 0, 5000) or nil,
         crestHeroes = cleanList(raw.crestHeroes, nil, 30),
         reforge = cleanBool(raw.autoReforge),
         reforgeTier = (raw.reforgeTier == "A" or raw.reforgeTier == "S" or raw.reforgeTier == "X") and raw.reforgeTier or nil,
@@ -4266,6 +4372,10 @@ function Save.signature()
         tostring(Crest.manual),
         tostring(Crest.upgrade),
         tostring(Resume.on),
+        tostring(Story.on),
+        Story.mode,
+        tostring(Ui.bubbleX),
+        tostring(Ui.bubbleY),
         table.concat(sortedCopy(Crest.picked), ","),
         tostring(Reforge.on),
         Reforge.tier,
@@ -4332,6 +4442,10 @@ function Save.flush()
             crestManual = Crest.manual,
             crestUpgrade = Crest.upgrade,
             resume = Resume.on,
+            autoStoryReplay = Story.on,
+            storyMode = Story.mode,
+            bubbleX = Ui.bubbleX,
+            bubbleY = Ui.bubbleY,
             crestHeroes = sortedCopy(Crest.picked),
             autoReforge = Reforge.on,
             reforgeTier = Reforge.tier,
@@ -4481,7 +4595,7 @@ local BUBBLE_SIZE = 44 -- the floating circle shown while the window is minimize
 
 local main = new("Frame", {
     Parent = gui,
-    Position = UDim2.fromOffset(10, 10),
+    Position = UDim2.fromOffset(Ui.bubbleX, Ui.bubbleY),
     Size = UDim2.fromOffset(WIDTH, HEIGHT),
     BackgroundColor3 = C.bg,
     BorderSizePixel = 0,
@@ -4542,7 +4656,7 @@ new("UICorner", { Parent = closeButton, CornerRadius = UDim.new(0, 8) }) -- only
 local bubble = new("TextButton", {
     Parent = gui,
     Visible = false,
-    Position = UDim2.fromOffset(10, 10),
+    Position = UDim2.fromOffset(Ui.bubbleX, Ui.bubbleY),
     Size = UDim2.fromOffset(BUBBLE_SIZE, BUBBLE_SIZE),
     BackgroundColor3 = C.bar,
     BorderSizePixel = 0,
@@ -5061,6 +5175,9 @@ if Saved then
     if Saved.crestManual ~= nil then Crest.manual = Saved.crestManual end
     if Saved.crestUpgrade ~= nil then Crest.upgrade = Saved.crestUpgrade end
     if Saved.resume ~= nil then Resume.on = Saved.resume end
+    if Saved.storyMode then Story.mode = Saved.storyMode end
+    if Saved.bubbleX then Ui.bubbleX = Saved.bubbleX end
+    if Saved.bubbleY then Ui.bubbleY = Saved.bubbleY end
     if Saved.crestHeroes then Crest.picked = Saved.crestHeroes end
     if Saved.reforgeTier then Reforge.tier = Saved.reforgeTier end
     if Saved.reforgeKeep then Reforge.keep = Saved.reforgeKeep end
@@ -5649,6 +5766,23 @@ Raid.status = makeLabel({
     Text = Raid.statusText(),
 })
 
+section("Story")
+Story.ui = switchRow("Auto Story replay", "Starts the next run the moment a stage ends")
+Story.group = chipGroup("After each stage", {}, { Story.mode }, 1, function(list)
+    if list[1] then Story.mode = list[1] end
+end)
+Story.group.add("repeat", "Repeat the same stage")
+Story.group.add("next", "Go to the next stage")
+Story.status = makeLabel({
+    Parent = row(30),
+    Size = UDim2.fromScale(1, 1),
+    TextSize = 11,
+    TextColor3 = C.sub,
+    TextWrapped = true,
+    TextYAlignment = Enum.TextYAlignment.Top,
+    Text = Story.statusText(),
+})
+
 section("Team slots (0 = leave the team alone)")
 local slotInfiniteBox
 slotInfiniteBox = numberRow("Infinite team slot", Modes.slots.infinite, function(value)
@@ -5733,6 +5867,7 @@ local function syncSwitches()
     Rush.ui.draw(Rush.on)
     Resume.ui.draw(Resume.on)
     Raid.ui.draw(Raid.on)
+    Story.ui.draw(Story.on)
     Crest.ui.draw(Crest.on)
     Crest.manualUi.draw(Crest.manual)
     Crest.upgradeUi.draw(Crest.upgrade)
@@ -5753,7 +5888,7 @@ local function syncSwitches()
     Tabs.mark(3, Food.cook or Food.eat)
     Tabs.mark(4, Hook.gemsOn or Hook.gearOn or Hook.bagOn)
     Tabs.mark(5, Trade.send or Trade.accept)
-    Tabs.mark(6, Rush.on or Raid.on)
+    Tabs.mark(6, Rush.on or Raid.on or Story.on)
     Tabs.mark(7, Crest.on or Reforge.on)
 end
 
@@ -5899,6 +6034,7 @@ end
 local function refreshModes()
     setText(Rush.status, Rush.statusText())
     setText(Raid.status, Raid.statusText())
+    setText(Story.status, Story.statusText())
 end
 
 local function refreshGear()
@@ -5982,6 +6118,12 @@ connect(Raid.ui.hit.Activated, function()
     refresh()
 end)
 
+connect(Story.ui.hit.Activated, function()
+    Story.setOn(not Story.on)
+    syncSwitches()
+    refresh()
+end)
+
 connect(Crest.ui.hit.Activated, function()
     Crest.setOn(not Crest.on)
     syncSwitches()
@@ -6056,7 +6198,7 @@ end)
 
 -- minimize: the window turns into the small floating circle (tap it to open the window again, drag it to move it).
 -- While it is a circle the window is hidden, so the refresh loop does no work at all.
-local minimized = false -- window shrunk to the circle
+local minimized = true  -- window shrunk to the circle (it starts that way: nothing is refreshed until you open it)
 local hidden = false    -- RightShift: everything hidden (window or circle)
 
 -- the room the circle / window can move in (the size of the screen gui; falls back to the start size)
@@ -6082,6 +6224,12 @@ local function applyVisibility()
     main.Visible = not hidden and not minimized
     bubble.Visible = not hidden and minimized
 end
+do
+    local x, y = bubbleBounds(Ui.bubbleX, Ui.bubbleY) -- keep the remembered spot on this screen
+    bubble.Position = UDim2.fromOffset(x, y)
+    main.Position = UDim2.fromOffset(x, y)
+end
+applyVisibility()
 
 local function setMinimized(on)
     if minimized == on then return end
@@ -6090,6 +6238,7 @@ local function setMinimized(on)
         -- the circle appears where the window's top-left corner was
         local x, y = bubbleBounds(main.Position.X.Offset, main.Position.Y.Offset)
         bubble.Position = UDim2.fromOffset(x, y)
+        Ui.bubbleX, Ui.bubbleY = x, y
     else
         -- the window opens where the circle is (kept on screen)
         local x, y = windowBounds(bubble.Position.X.Offset, bubble.Position.Y.Offset)
@@ -6226,6 +6375,8 @@ connect(bubble.InputBegan, function(input)
         beginDrag(input, bubble, bubbleBounds, function(travel)
             if travel < TAP_SLOP then
                 setMinimized(false)
+            else
+                Ui.bubbleX, Ui.bubbleY = bubble.Position.X.Offset, bubble.Position.Y.Offset -- remembered for next time
             end
         end)
     end
@@ -6367,6 +6518,9 @@ if pick(Saved and Saved.rush, false) then
 end
 if pick(Saved and Saved.raid, false) then
     Raid.setOn(true)
+end
+if pick(Saved and Saved.storyReplay, false) then
+    Story.setOn(true)
 end
 if pick(Saved and Saved.crest, false) then
     Crest.setOn(true)
