@@ -2891,7 +2891,7 @@ end
 -- NOT seen in the log (taken from another script, so watch the status line): "quit" after the last boss,
 -- and Shared.BossRush.RestLeft for the cooldown.
 -- Nothing polls the game: the Battle messages drive a rush, one slow loop only starts the next one.
-local Modes = { slots = { infinite = 0, rush = 0 } } -- 0 = leave the team alone
+local Modes = { slots = { infinite = 0, rush = 0, raid = 0 } } -- 0 = leave the team alone
 
 function Modes.slotMax()
     return math.max(1, math.floor(tonumber(Game.Defs and Game.Defs.TeamSlots) or 5))
@@ -2899,6 +2899,14 @@ end
 
 function Modes.clampSlot(value)
     return math.clamp(math.floor(tonumber(value) or 0), 0, Modes.slotMax())
+end
+
+-- the game's own settings message (what its toggles send)
+function Modes.setting(key, value)
+    local remote = Net.get("Setting")
+    if remote and remote:IsA("RemoteEvent") then
+        remote:FireServer(key, value)
+    end
 end
 
 -- switches the team the way the game's own team screen does. true = the slot is in use (or 0 = nothing to do)
@@ -2925,10 +2933,240 @@ function Modes.useSlot(slot)
     return false
 end
 
+--========================--
+-- Resume: back to the previous mode after Boss Rush --
+--========================--
+-- Everything here belongs to ONE account (Player.UserId, never the HWID):
+--   * the snapshot lives in this clone's own Lua state, plus its own file AntiAfkResume_<UserId>.json, so it survives a
+--     rejoin. It is never written into the shared settings file, and a file is only used when its userId is this account's
+--     and it is recent. Nothing is kept in getgenv or any table the clones could share.
+--   * what the account is doing comes from the Battle messages (no polling). Checked in a spy log of the real game:
+--     "state" / "wave" carry story = { stage, diff, wave, waves } in a Story stage; Story:InvokeServer("start", stage, diff)
+--     starts one and answers { ok = true }. Boss Rush "leave" puts you back in Infinite by itself (so Infinite needs nothing).
+--   * taken right BEFORE Boss Rush starts: mode, Story stage + difficulty, team slot, the Story auto setting.
+--   * put back after the rush: team slot first, then the Story stage. 3 tries with growing waits, then it gives up.
+-- NOT in the log (taken from another script, so watch the status line): "Story leave" and Setting "storyAuto".
+local Resume = {
+    on = true,
+    kind = nil, story = nil,     -- what this account is doing now: "infinite", "story", "raid" or "rush"; story = { stage, diff }
+    snap = nil,                  -- what it was doing before Boss Rush
+    busy = false, retryAt = 0,
+    file = "AntiAfkResume_" .. tostring(Player.UserId) .. ".json",
+    fileOk = typeof(writefile) == "function" and typeof(readfile) == "function",
+    last = "",
+}
+
+function Resume.observe(kind, payload)
+    local story = payload.story
+    if kind == "state" then
+        if payload.rush ~= nil then
+            Resume.kind = "rush"
+        elseif payload.raid ~= nil then
+            Resume.kind = "raid"
+        elseif type(story) == "table" then
+            Resume.kind = "story"
+        else
+            Resume.kind = "infinite"
+        end
+    elseif kind == "wave" then
+        if payload.rush ~= nil then
+            Resume.kind = "rush"
+        elseif payload.raid ~= nil then
+            Resume.kind = "raid"
+        elseif type(story) == "table" then
+            Resume.kind = "story"
+        elseif Resume.kind == nil then
+            Resume.kind = "infinite"
+        end
+    end
+    if type(story) == "table" then
+        local stage, diff = tonumber(story.stage), tonumber(story.diff)
+        if stage and diff then
+            Resume.story = { stage = stage, diff = diff }
+        end
+    end
+end
+
+function Resume.describe(snap)
+    local text = "Infinite"
+    if snap.kind == "story" then
+        text = string.format("Story stage %d (difficulty %d)", snap.stage or 0, snap.diff or 0)
+    elseif snap.kind == "raid" then
+        text = "Raid"
+    end
+    if snap.slot and snap.slot >= 1 then
+        text = text .. string.format(", team slot %d", snap.slot)
+    end
+    return text
+end
+
+function Resume.save()
+    local snap = Resume.snap
+    if not (Resume.fileOk and snap) then return end
+    local okEncode, text = pcall(HttpService.JSONEncode, HttpService, {
+        userId = snap.userId, kind = snap.kind, stage = snap.stage, diff = snap.diff,
+        slot = snap.slot, storyAuto = snap.storyAuto, at = snap.at,
+    })
+    if okEncode then
+        pcall(writefile, Resume.file, text)
+    end
+end
+
+function Resume.clear()
+    Resume.snap = nil
+    Resume.retryAt = 0
+    if Resume.fileOk then
+        if typeof(delfile) == "function" then
+            pcall(delfile, Resume.file)
+        else
+            pcall(writefile, Resume.file, "{}")
+        end
+    end
+end
+
+-- a snapshot left by an earlier run of THIS account (a restart or rejoin in the middle of a rush)
+function Resume.load()
+    if not Resume.fileOk then return end
+    if typeof(isfile) == "function" then
+        local okFile, exists = pcall(isfile, Resume.file)
+        if not (okFile and exists) then return end
+    end
+    local okRead, text = pcall(readfile, Resume.file)
+    if not (okRead and type(text) == "string") then return end
+    local okDecode, raw = pcall(HttpService.JSONDecode, HttpService, text)
+    if not (okDecode and type(raw) == "table") then return end
+    if tonumber(raw.userId) ~= Player.UserId then return end          -- only this account's own snapshot
+    if (tonumber(raw.at) or 0) < os.time() - 1800 then return end     -- and only a recent one
+    local kind = raw.kind
+    if kind ~= "infinite" and kind ~= "story" and kind ~= "raid" then return end
+    local snap = { userId = Player.UserId, kind = kind, at = tonumber(raw.at) }
+    snap.slot = type(raw.slot) == "number" and math.clamp(math.floor(raw.slot), 0, 9) or nil
+    if raw.storyAuto == true or raw.storyAuto == false or raw.storyAuto == "repeat" then
+        snap.storyAuto = raw.storyAuto
+    end
+    if kind == "story" then
+        local stage, diff = tonumber(raw.stage), tonumber(raw.diff)
+        if not (stage and diff) then return end
+        snap.stage, snap.diff = math.clamp(math.floor(stage), 1, 500), math.clamp(math.floor(diff), 1, 10)
+    end
+    Resume.snap = snap
+    Resume.last = "Found a saved " .. Resume.describe(snap) .. " from before"
+end
+
+-- taken right before Boss Rush starts, never after it
+function Resume.capture()
+    if Resume.snap then return Resume.snap end
+    local data = Data.get()
+    local snap = {
+        userId = Player.UserId, kind = "infinite", at = os.time(),
+        slot = data and tonumber(data.teamSlot) or nil,
+    }
+    local auto = data and data.storyAuto
+    if auto == true or auto == false or auto == "repeat" then
+        snap.storyAuto = auto
+    end
+    if Resume.kind == "story" and Resume.story then
+        snap.kind, snap.stage, snap.diff = "story", Resume.story.stage, Resume.story.diff
+    elseif Resume.kind == "raid" then
+        snap.kind = "raid"
+    end
+    Resume.snap = snap
+    Resume.save()
+    Resume.last = "Saved before the rush: " .. Resume.describe(snap)
+    return snap
+end
+
+-- a Story stage has to be left before a rush starts, and the game's own auto must not start the next one meanwhile
+function Resume.leaveStory()
+    Modes.setting("storyAuto", false)
+    local remote = Net.get("Story")
+    if remote and remote:IsA("RemoteFunction") then
+        Net.invoke(remote, 8, "leave")
+    end
+    Resume.kind = "infinite"
+    task.wait(0.5)
+end
+
+function Resume.toStory(snap)
+    if Resume.kind == "story" then
+        return true -- already in a Story stage (this account's own loop started it): leave it alone
+    end
+    local remote = Net.get("Story")
+    if not (remote and remote:IsA("RemoteFunction")) then
+        return false, "no Story remote"
+    end
+    local data = Data.get()
+    if snap.storyAuto ~= nil and data and data.storyAuto ~= snap.storyAuto then
+        Modes.setting("storyAuto", snap.storyAuto)
+    end
+    local result, message = Net.invoke(remote, 8, "start", snap.stage, snap.diff)
+    if result and result.ok then
+        return true
+    end
+    return false, tostring((result and result.msg) or message or "refused")
+end
+
+-- puts this account back: team slot first, then the mode. false = not yet (it tries again later, 3 times at most)
+function Resume.restore()
+    local snap = Resume.snap
+    if not snap then return true end
+    if os.clock() < Resume.retryAt then return false end
+    local slot = tonumber(snap.slot)
+    Modes.useSlot((slot and slot >= 1) and slot or Modes.slots.infinite)
+    local ok, why = true, nil
+    if snap.kind == "story" then
+        ok, why = Resume.toStory(snap)
+    end
+    -- Infinite: the game put us there itself. Raid: the raid loop starts it again when Auto Raid is on
+    if ok then
+        Resume.last = "Back to " .. Resume.describe(snap)
+        Resume.clear()
+        return true
+    end
+    snap.tries = (snap.tries or 0) + 1
+    if snap.tries >= 3 then
+        Resume.last = string.format("Could not return to %s (%s). Gave up after 3 tries", Resume.describe(snap), tostring(why))
+        Resume.clear()
+        return false
+    end
+    Resume.retryAt = os.clock() + (snap.tries == 1 and 10 or 30)
+    Resume.last = string.format("Return failed (%s), trying again (%d of 3)", tostring(why), snap.tries + 1)
+    return false
+end
+
+pcall(Resume.load)
+
+-- loads a game module once, in the background. returns (ready, module)
+function Modes.module(key, path)
+    if Game[key] ~= nil then return true, Game[key] end
+    local flag = key .. "State"
+    if Game[flag] == nil then
+        Game[flag] = "loading"
+        task.spawn(function()
+            Game[key] = requireGame(path)
+            Game[flag] = "done"
+        end)
+    end
+    return Game[flag] == "done", Game[key]
+end
+
+local Raid = {
+    on = false,
+    active = false, seenAt = 0,          -- a raid is running (the last time the game said so)
+    bosses = { "raid_gun" },             -- picks: boss ids
+    diffs = { "d1" },                    -- picks: d1 Normal, d2 Nightmare, d3 Abyss
+    turn = 0, runs = 0, fails = 0, waitUntil = 0,
+    conn = nil,
+    last = "Auto Raid is off",
+}
+Raid.diffNames = { [1] = "Normal", [2] = "Nightmare", [3] = "Abyss" }
+
 local Rush = {
     on = false,
     id = "bijuu",       -- the rush to run (the one seen in the log); the list is filled from the game's own data
     active = false,     -- a Boss Rush is running right now
+    ready = false,      -- the cooldown is over: Boss Rush is about to start (a raid steps aside)
+    attachedAt = 0,     -- when Auto Boss Rush was turned on (the first seconds are used to see what the account is doing)
     activeAt = 0,
     waitUntil = 0,      -- after a refusal: do not ask again before this time
     runs = 0,
@@ -2936,16 +3174,8 @@ local Rush = {
     conn = nil,
 }
 
--- Shared.BossRush is loaded once, in the background
 function Rush.module()
-    if Game.rushState == nil then
-        Game.rushState = "loading"
-        task.spawn(function()
-            Game.BossRush = requireGame("Shared.BossRush")
-            Game.rushState = "done"
-        end)
-    end
-    return Game.rushState == "done", Game.BossRush
+    return Modes.module("BossRush", "Shared.BossRush")
 end
 
 -- adds the game's rushes to the pick list (names come from the game)
@@ -2991,6 +3221,7 @@ end
 -- the rush is over (won or lost): leave, which puts you back in Infinite, and go back to the Infinite team
 function Rush.finish(info)
     if not Rush.on then return end
+    Resume.busy = true
     task.wait(0.5)
     local remote = Net.get("Rush")
     if remote and remote:IsA("RemoteFunction") then
@@ -2998,9 +3229,16 @@ function Rush.finish(info)
     end
     Rush.active = false
     Rush.waitUntil = os.clock() + 3
-    Rush.last = string.format("Rush over (%s, boss %s of %s). Back in Infinite",
+    local summary = string.format("Rush over (%s, boss %s of %s)",
         tostring(info.result or "?"), tostring(info.reached or "?"), tostring(info.of or "?"))
-    Modes.useSlot(Modes.slots.infinite)
+    if Resume.on and Resume.snap then
+        pcall(Resume.restore) -- this account's own previous mode and team
+        Rush.last = summary .. ". " .. Resume.last
+    else
+        Rush.last = summary .. ". Back in Infinite"
+        Modes.useSlot(Modes.slots.infinite)
+    end
+    Resume.busy = false
 end
 
 function Rush.attach()
@@ -3009,6 +3247,9 @@ function Rush.attach()
     if not (remote and remote:IsA("RemoteEvent")) then return end
     Rush.conn = connect(remote.OnClientEvent, function(kind, payload)
         if type(payload) ~= "table" then return end
+        if kind == "state" or kind == "wave" then
+            Resume.observe(kind, payload)
+        end
         if kind == "state" then
             local inRush = payload.rush ~= nil
             if inRush and not Rush.active then
@@ -3032,9 +3273,21 @@ end
 
 -- the one slow loop: starts the next rush when none is running and the cooldown is over. returns seconds to sleep
 function Rush.step()
+    Rush.ready = false
     if Rush.active then
         if os.clock() - Rush.activeAt < 900 then return 3 end
         Rush.active = false -- a rush never takes 15 minutes: the end message was missed
+    end
+    if Resume.busy then return 2 end
+    if Resume.snap and not Resume.on then
+        Resume.clear()
+    end
+    if Resume.snap then
+        -- still owed from an earlier rush (a restart, a missed end message or a failed return): go back first
+        if os.clock() >= Resume.retryAt then
+            pcall(Resume.restore)
+        end
+        return 3
     end
     if os.clock() < Rush.waitUntil then return 2 end
     local ready, module = Rush.module()
@@ -3052,10 +3305,24 @@ function Rush.step()
         Rush.last = "Cooldown: next rush in " .. formatTime(left)
         return math.clamp(left, 2, 30)
     end
+    Rush.ready = true
     local remote = Net.get("Rush")
     if not (remote and remote:IsA("RemoteFunction")) then
         Rush.last = "No Rush remote found"
         return 30
+    end
+    if Resume.on and not Resume.kind and os.clock() - Rush.attachedAt < 15 then
+        Rush.last = "Detecting what this account is doing"
+        return 2
+    end
+    local snap = Resume.on and Resume.capture() or nil
+    if Raid.on and Raid.active then
+        Rush.last = "Leaving the raid for Boss Rush"
+        Raid.leave()
+        task.wait(1.5)
+    end
+    if snap and snap.kind == "story" then
+        Resume.leaveStory()
     end
     local switched = Modes.useSlot(Modes.slots.rush)
     local result, message = Net.invoke(remote, 8, "start", Rush.id)
@@ -3066,7 +3333,11 @@ function Rush.step()
     end
     Rush.last = "Boss Rush: " .. tostring((result and result.msg) or message or "refused")
     Rush.waitUntil = os.clock() + 60
-    Modes.useSlot(Modes.slots.infinite)
+    if Resume.snap then
+        pcall(Resume.restore) -- nothing changed in the end: put the account back where it was
+    else
+        Modes.useSlot(Modes.slots.infinite)
+    end
     return 5
 end
 
@@ -3082,6 +3353,7 @@ function Rush.setOn(on)
         return
     end
     Rush.last = "Auto Boss Rush is on"
+    Rush.attachedAt = os.clock()
     pcall(Rush.attach)
     startLoop("rush", function(isAlive)
         while isAlive() and Rush.on do
@@ -3096,7 +3368,766 @@ function Rush.setOn(on)
 end
 
 function Rush.statusText()
-    return string.format("%s  |  rushes started: %d", Rush.last, Rush.runs)
+    local text = string.format("%s  |  rushes started: %d", Rush.last, Rush.runs)
+    if Resume.last ~= "" then
+        text = text .. "\nReturn: " .. Resume.last
+    end
+    return text
+end
+
+
+--========================--
+-- Gear: Auto Crest + Auto Reforge --
+--========================--
+-- Checked in the game's own data and screens (spy log + decompiled modules):
+--   * Crests: 1 Common 88.9%, 2 Epic 10%, 3 Legendary 1%, 4 Mythic 0.1%, 5 Secret 0.001% per roll; 3 crests per
+--     rarity (Secret 2). Crest:InvokeServer("auto", { hero, rarity }) is ONE roll. The game's own screen treats a roll
+--     below the rarity as skipped, and a better one that differs from the old crest as pending: you answer "keep" or "replace".
+--   * Gear: grades X (best, x = true), S, A, B, C, D. Equip.GradeReached(a, b) is true when a is b or better.
+--     Gear:InvokeServer("autoreforge", { uid, tier }) is ONE roll (50 ore). The game's own screen repeats it until the
+--     answer says extra.hit (the tier is reached) or extra.out (no ore); the server keeps the better rolls by itself.
+--     X is about 1 in 100,000 per roll.
+--   * Your data: team = hero keys, equip[hero] = 2 gear ids ("" = empty), gear[uid] = { t, r, l, s }, crests[hero].
+-- Both work on your team; each one sleeps a long time when there is nothing to do.
+local function prettyName(key)
+    return (tostring(key):gsub("^%l", string.upper))
+end
+
+local function sortedCopy(list)
+    local out = {}
+    for _, value in ipairs(list) do
+        table.insert(out, tostring(value))
+    end
+    table.sort(out)
+    return out
+end
+
+local Crest = {
+    on = false,
+    choices = { "r4" },                   -- any of these ends a hero's search: "r3/r4/r5" = a crest of that rarity or better, or an exact crest id
+    cur = nil,                            -- what the choices mean right now (built from the game's crest data every step)
+    keep = 0,                             -- tokens that stay unspent
+    upgrade = true,                       -- also take a better crest that is not one of your picks (a pity Secret, say)
+    event = nil,                          -- the last keep / replace decision, shown in the status
+    manual = false, picked = {},          -- only the picked heroes (off = every hero in your team)
+    got = {}, gotAt = {}, rolls = 0,
+    expected = nil,
+    last = "Auto Crest is off",
+}
+Crest.rarityNames = { [1] = "Common", [2] = "Epic", [3] = "Legendary", [4] = "Mythic", [5] = "Secret" }
+
+-- turns the picks into: ids (exact crests), floor (lowest "or better" rarity, or nil) and send (the rarity sent with "auto")
+function Crest.spec(crests)
+    local ids, floor, send, any = {}, nil, 5, false
+    for _, choice in ipairs(Crest.choices) do
+        local rarity = type(choice) == "string" and choice:match("^r(%d)$")
+        if rarity then
+            rarity = math.clamp(tonumber(rarity), 1, 5)
+            floor = math.min(floor or rarity, rarity)
+            send = math.min(send, rarity)
+            any = true
+        elseif type(choice) == "string" and choice:match("^crest_") then
+            ids[choice] = true
+            send = math.min(send, math.max(1, Crest.rarityOf(crests, choice)))
+            any = true
+        end
+    end
+    if not any then
+        floor, send = 4, 4 -- nothing valid picked: Mythic or better
+    end
+    return { ids = ids, floor = floor, send = send }
+end
+
+function Crest.rarityName(crests, rarity)
+    local list = crests and crests.Rarities
+    local entry = type(list) == "table" and list[rarity]
+    return type(entry) == "table" and entry.name or Crest.rarityNames[rarity] or tostring(rarity)
+end
+
+function Crest.rarityOf(crests, crest)
+    local def = crest and type(crests.Defs) == "table" and crests.Defs[crest]
+    return type(def) == "table" and tonumber(def.r or def.rarity) or 0
+end
+
+function Crest.wanted(crests, crest)
+    local spec = Crest.cur
+    if not (crest and spec) then return false end
+    if spec.ids[crest] then return true end
+    return spec.floor ~= nil and Crest.rarityOf(crests, crest) >= spec.floor
+end
+
+function Crest.goalName(crests)
+    local names = {}
+    for _, choice in ipairs(sortedCopy(Crest.choices)) do
+        local rarity = choice:match("^r(%d)$")
+        if rarity then
+            table.insert(names, Crest.rarityName(crests, tonumber(rarity)) .. " or better")
+        else
+            local def = type(crests.Defs) == "table" and crests.Defs[choice]
+            table.insert(names, type(def) == "table" and def.name or choice)
+        end
+    end
+    if #names > 3 then
+        return table.concat(names, ", ", 1, 3) .. string.format(" and %d more", #names - 3)
+    end
+    return table.concat(names, ", ")
+end
+
+-- about how many rolls one hero needs until any of the picked crests drops (from the game's own odds)
+function Crest.expectedRolls(crests)
+    local spec = Crest.cur
+    if not (spec and type(crests.Defs) == "table" and type(crests.Odds) == "table") then return nil end
+    local counts = {}
+    for _, def in pairs(crests.Defs) do
+        local rarity = type(def) == "table" and tonumber(def.r or def.rarity)
+        if rarity then
+            counts[rarity] = (counts[rarity] or 0) + 1
+        end
+    end
+    local chance = 0
+    for id, def in pairs(crests.Defs) do
+        local rarity = type(def) == "table" and tonumber(def.r or def.rarity)
+        if rarity and (spec.ids[id] or (spec.floor and rarity >= spec.floor)) then
+            local odds = tonumber(crests.Odds[rarity]) or 0
+            chance = chance + odds / 100 / math.max(1, counts[rarity] or 1)
+        end
+    end
+    if chance <= 0 then return nil end
+    return math.floor(1 / chance + 0.5)
+end
+
+-- the heroes to roll for
+function Crest.team(data)
+    local out = {}
+    if Crest.manual then
+        local owned = type(data.owned) == "table" and data.owned or nil
+        for _, hero in ipairs(Crest.picked) do
+            if not owned or owned[hero] ~= nil then
+                table.insert(out, hero)
+            end
+        end
+        return out
+    end
+    for _, hero in ipairs(type(data.team) == "table" and data.team or {}) do
+        if type(hero) == "string" and hero ~= "" then
+            table.insert(out, hero)
+        end
+    end
+    return out
+end
+
+-- hero buttons: your team, plus any hero you picked before
+function Crest.syncHeroes()
+    local group = Crest.heroGroup
+    local data = Data.get()
+    if not (group and data) then return end
+    local inTeam, picked = {}, {}
+    for _, hero in ipairs(type(data.team) == "table" and data.team or {}) do
+        if type(hero) == "string" and hero ~= "" then
+            inTeam[hero] = true
+            group.add(hero, prettyName(hero))
+        end
+    end
+    for _, hero in ipairs(Crest.picked) do
+        picked[hero] = true
+    end
+    for _, option in ipairs(group.options) do
+        group.setVisible(option, inTeam[option] == true or picked[option] == true)
+    end
+end
+
+-- adds the game's crests to the target list, rarest first
+function Crest.populate()
+    for _ = 1, 40 do
+        if not App.alive then return end
+        local ready, crests = Modes.module("Crests", "Shared.Crests")
+        if ready then
+            local group = Crest.targetGroup
+            if group and crests and type(crests.Order) == "table" and type(crests.Defs) == "table" then
+                local ids = {}
+                for _, id in ipairs(crests.Order) do
+                    if crests.Defs[id] then
+                        table.insert(ids, id)
+                    end
+                end
+                table.sort(ids, function(a, b)
+                    local ra, rb = Crest.rarityOf(crests, a), Crest.rarityOf(crests, b)
+                    if ra ~= rb then return ra > rb end
+                    return a < b
+                end)
+                for _, id in ipairs(ids) do
+                    local def = crests.Defs[id]
+                    group.add(id, string.format("%s (%s)", tostring(def.name or id), Crest.rarityName(crests, def.r)))
+                end
+            end
+            return
+        end
+        task.wait(0.5)
+    end
+end
+
+-- how good a crest is for you: rarity first, and at the same rarity a crest you picked beats one you did not
+function Crest.rank(crests, crest)
+    local rarity = crest and Crest.rarityOf(crests, crest) or 0
+    if rarity <= 0 then return 0 end -- no crest at all
+    return rarity * 2 + (Crest.wanted(crests, crest) and 1 or 0)
+end
+
+-- is `new` worth more than `old`? With "take better crests" off, only a crest you picked can replace the old one
+function Crest.better(crests, new, old)
+    if Crest.upgrade then
+        return Crest.rank(crests, new) > Crest.rank(crests, old)
+    end
+    return Crest.wanted(crests, new)
+        and (not Crest.wanted(crests, old) or Crest.rarityOf(crests, new) > Crest.rarityOf(crests, old))
+end
+
+-- the rarity worth rolling for with this crest on: the lowest picked crest that would be better than it.
+-- nil = nothing you picked would improve it, so this hero is done
+function Crest.sendFor(crests, have)
+    local best
+    for id in pairs(crests.Defs) do
+        if Crest.wanted(crests, id) and Crest.better(crests, id, have) then
+            local rarity = Crest.rarityOf(crests, id)
+            if rarity > 0 and (not best or rarity < best) then
+                best = rarity
+            end
+        end
+    end
+    return best
+end
+
+function Crest.label(crests, crest)
+    if not crest then return "no crest" end
+    local def = type(crests.Defs) == "table" and crests.Defs[crest]
+    local name = type(def) == "table" and def.name or tostring(crest)
+    return string.format("%s (%s)", tostring(name), Crest.rarityName(crests, Crest.rarityOf(crests, crest)))
+end
+
+-- a crest waits for your answer. Replace when it is better than the one worn, keep the old one when it is not
+function Crest.settle(remote, crests, hero, crest, old)
+    local take = Crest.better(crests, crest, old)
+    Net.invoke(remote, 8, take and "replace" or "keep")
+    if take and hero and crest then
+        Crest.got[hero], Crest.gotAt[hero] = crest, os.clock()
+    end
+    local who = prettyName(hero or "?")
+    if take then
+        Crest.event = string.format("%s: took %s over %s", who, Crest.label(crests, crest), Crest.label(crests, old))
+    else
+        Crest.event = string.format("%s: kept %s, %s is not better", who, Crest.label(crests, old), Crest.label(crests, crest))
+    end
+    return take
+end
+
+function Crest.step()
+    local ready, crests = Modes.module("Crests", "Shared.Crests")
+    if not ready then
+        Crest.last = "Loading crest data"
+        return 1
+    end
+    if not crests then
+        Crest.last = "Crest data not found"
+        return 60
+    end
+    local data = Data.get()
+    if not data then
+        Crest.last = "Waiting for your account data"
+        return 5
+    end
+    local remote = Net.get("Crest")
+    if not (remote and remote:IsA("RemoteFunction")) then
+        Crest.last = "No Crest remote found"
+        return 60
+    end
+    Crest.cur = Crest.spec(crests)
+    local owned = type(data.crests) == "table" and data.crests or {}
+    local pending = data.crestPending
+    if type(pending) == "table" and pending.k then
+        Crest.settle(remote, crests, pending.k, pending.c, owned[pending.k]) -- an offer still waiting from before
+    end
+    for hero, crest in pairs(Crest.got) do
+        -- forget a crest we remembered once the game's data shows it, or after 2 minutes
+        if owned[hero] == crest or os.clock() - (Crest.gotAt[hero] or 0) > 120 then
+            Crest.got[hero], Crest.gotAt[hero] = nil, nil
+        end
+    end
+
+    local heroes = Crest.team(data)
+    if #heroes == 0 then
+        Crest.last = Crest.manual and "Pick at least one hero" or "No team found"
+        return 10
+    end
+    local cost = tonumber(crests.RollCost) or 1
+    local tokens = tonumber(data.crestTokens) or 0
+    Crest.expected = Crest.expectedRolls(crests)
+    local rolls, finished = 0, 0
+    for _, hero in ipairs(heroes) do
+        local have = Crest.got[hero] or owned[hero]
+        local send = Crest.sendFor(crests, have)
+        while send and rolls < 60 do
+            if not (Crest.on and App.alive) then return 5 end
+            if tokens - cost < Crest.keep then
+                Crest.last = string.format("Keeping %d tokens (%d left)", Crest.keep, tokens)
+                return 30
+            end
+            local result, message = Net.invoke(remote, 8, "auto", { hero, send })
+            local info = result and result.ok and result.res
+            if type(info) ~= "table" then
+                Crest.last = "Crest: " .. tostring((result and result.msg) or message or "roll failed")
+                return 30
+            end
+            rolls, tokens = rolls + 1, tokens - cost
+            Crest.rolls = Crest.rolls + 1
+            if info.out then
+                Crest.last = "Out of crest tokens"
+                return 60
+            end
+            local rolled = info.crest
+            if info.pending then
+                -- the game asks: keep the old crest or replace it. Decided on what is better, not only on your picks
+                if Crest.settle(remote, crests, hero, rolled, info.old or have) then
+                    have = rolled
+                end
+            elseif rolled and (info.first or (info.hit and not info.same and not info.skipped)) then
+                have = rolled -- put on without asking (the hero had no crest)
+                Crest.got[hero], Crest.gotAt[hero] = rolled, os.clock()
+            end
+            send = Crest.sendFor(crests, have)
+            if not send then
+                finished = finished + 1
+                Crest.last = string.format("%s has %s", prettyName(hero), Crest.label(crests, have))
+            end
+            task.wait(0.25)
+        end
+    end
+    if rolls == 0 then
+        Crest.last = "Nothing to roll: no hero can be improved with what you picked"
+        return 20
+    end
+    if finished == 0 then
+        Crest.last = string.format("Rolled %d, still looking for one of: %s (%d tokens left)", rolls, Crest.goalName(crests), tokens)
+    end
+    return 1
+end
+
+function Crest.setOn(on)
+    on = on and true or false
+    if Crest.on == on then return end
+    Crest.on = on
+    stopLoop("crest")
+    if not on then
+        Crest.last = "Auto Crest is off"
+        return
+    end
+    Crest.last = "Auto Crest is on"
+    startLoop("crest", function(isAlive)
+        while isAlive() and Crest.on do
+            local ok, pause = pcall(Crest.step)
+            if not ok then
+                Crest.last = "Error: " .. tostring(pause)
+                pause = 10
+            end
+            sleep(tonumber(pause) or 5, isAlive)
+        end
+    end)
+end
+
+function Crest.statusText()
+    local text = string.format("%s  |  rolls: %d", Crest.last, Crest.rolls)
+    if Crest.expected then
+        text = text .. string.format("\nAbout %s rolls per hero on average for this goal", formatNumber(Crest.expected))
+    end
+    if Crest.event then
+        text = text .. "\n" .. Crest.event
+    end
+    return text
+end
+
+local Reforge = {
+    on = false, tier = "A",            -- A, S or X
+    keep = 0,                          -- ore that stays unspent
+    manual = false, picked = {},       -- only the picked gear (off = all gear your team wears)
+    hold = {}, rolls = 0,              -- hold[uid]: do not roll this gear again before that time
+    last = "Auto Reforge is off",
+}
+
+-- true when this grade already is the tier (or the best grade, X) or better
+function Reforge.reached(equip, grade, target)
+    if type(grade) ~= "table" then return false end
+    if grade.x then return true end
+    if Reforge.tier == "X" or not target then return false end
+    local ok, reached = pcall(equip.GradeReached, grade, target)
+    return ok and reached == true
+end
+
+-- the gear your team wears: { { uid, hero, gear } }
+function Reforge.worn(data)
+    local list, seen = {}, {}
+    local pool = type(data.gear) == "table" and data.gear or {}
+    local worn = type(data.equip) == "table" and data.equip or {}
+    for _, hero in ipairs(type(data.team) == "table" and data.team or {}) do
+        for _, uid in ipairs(type(worn[hero]) == "table" and worn[hero] or {}) do
+            local gear = uid ~= "" and not seen[uid] and pool[uid]
+            if gear then
+                seen[uid] = true
+                table.insert(list, { uid = uid, hero = hero, gear = gear })
+            end
+        end
+    end
+    return list
+end
+
+-- the worn gear that is not at the tier yet (only the picked pieces when "only the picked gear" is on)
+function Reforge.plan(data, equip, meta, target)
+    local chosen
+    if Reforge.manual then
+        chosen = {}
+        for _, uid in ipairs(Reforge.picked) do
+            chosen[uid] = true
+        end
+    end
+    local plan = {}
+    for _, entry in ipairs(Reforge.worn(data)) do
+        if not chosen or chosen[entry.uid] then
+            local okIs, isGear = pcall(equip.Is, entry.gear)
+            if okIs and isGear then
+                local okGrade, grade = pcall(equip.Grade, entry.gear)
+                if okGrade and not Reforge.reached(equip, grade, target) then
+                    local okCost, costs = pcall(meta.ReforgeCostOf, entry.gear)
+                    table.insert(plan, { uid = entry.uid, cost = tonumber(okCost and type(costs) == "table" and costs.ore) or 0 })
+                end
+            end
+        end
+    end
+    return plan
+end
+
+-- gear buttons: what your team wears now (name and grade), plus any piece you picked before
+function Reforge.syncGear()
+    local group = Reforge.gearGroup
+    local data = Data.get()
+    local ready, equip = Modes.module("Equip", "Shared.Equip")
+    if not (group and data and ready and equip) then return end
+    local present, picked = {}, {}
+    for _, entry in ipairs(Reforge.worn(data)) do
+        present[entry.uid] = true
+        local def = type(equip.Defs) == "table" and equip.Defs[entry.gear.t]
+        local name = type(def) == "table" and def.name or tostring(entry.gear.t)
+        local okGrade, grade = pcall(equip.Grade, entry.gear)
+        local gradeId = okGrade and type(grade) == "table" and grade.id or "?"
+        group.add(entry.uid, string.format("%s - %s [%s]", prettyName(entry.hero), tostring(name), tostring(gradeId)))
+    end
+    for _, uid in ipairs(Reforge.picked) do
+        picked[uid] = true
+    end
+    for _, option in ipairs(group.options) do
+        group.setVisible(option, present[option] == true or picked[option] == true)
+    end
+end
+
+function Reforge.step()
+    local readyEquip, equip = Modes.module("Equip", "Shared.Equip")
+    local readyMeta, meta = Modes.module("Meta", "Shared.Meta")
+    if not (readyEquip and readyMeta) then
+        Reforge.last = "Loading gear data"
+        return 1
+    end
+    if not (equip and meta) then
+        Reforge.last = "Gear data not found"
+        return 60
+    end
+    local data = Data.get()
+    if not data then
+        Reforge.last = "Waiting for your account data"
+        return 5
+    end
+    local remote = Net.get("Gear")
+    if not (remote and remote:IsA("RemoteFunction")) then
+        Reforge.last = "No Gear remote found"
+        return 60
+    end
+    if Reforge.manual and #Reforge.picked == 0 then
+        Reforge.last = "Pick at least one piece of gear"
+        return 10
+    end
+    local okTarget, target = pcall(equip.GradeById, Reforge.tier)
+    target = okTarget and target or nil
+
+    local plan = Reforge.plan(data, equip, meta, target)
+    local now, item = os.clock(), nil
+    for _, entry in ipairs(plan) do
+        if (Reforge.hold[entry.uid] or 0) <= now then
+            item = entry
+            break
+        end
+    end
+    if not item then
+        if #plan == 0 then
+            Reforge.last = "Every picked gear is at tier " .. Reforge.tier .. " or better"
+            return 15
+        end
+        Reforge.last = "Waiting for the game to update the gear"
+        return 2
+    end
+    local ore = tonumber(data.ore) or 0
+    if ore < item.cost or ore - item.cost < Reforge.keep then
+        Reforge.last = string.format("Keeping ore: %d left, %d to keep, a roll costs %d", ore, Reforge.keep, item.cost)
+        return 30
+    end
+
+    local result, message = Net.invoke(remote, 8, "autoreforge", { item.uid, Reforge.tier })
+    if not (result and result.ok) then
+        Reforge.last = "Reforge: " .. tostring((result and result.msg) or message or "refused")
+        return 15
+    end
+    Reforge.rolls = Reforge.rolls + 1
+    local extra = result.extra
+    if type(extra) == "table" then
+        if extra.out then
+            Reforge.last = "Out of ore"
+            return 60
+        end
+        Reforge.last = string.format("Rolled %s on %s (%d rolls)%s", tostring(extra.grade or "?"), item.uid, Reforge.rolls,
+            extra.hit and " - tier reached" or "")
+        -- the game says this roll reached the tier (and kept it): give its data a moment to update before this gear is looked at again
+        if extra.hit then
+            Reforge.hold[item.uid] = os.clock() + 6
+        end
+    end
+    return 0.35
+end
+
+function Reforge.setOn(on)
+    on = on and true or false
+    if Reforge.on == on then return end
+    Reforge.on = on
+    stopLoop("reforge")
+    Reforge.hold = {}
+    if not on then
+        Reforge.last = "Auto Reforge is off"
+        return
+    end
+    Reforge.last = "Auto Reforge is on"
+    startLoop("reforge", function(isAlive)
+        while isAlive() and Reforge.on do
+            local ok, pause = pcall(Reforge.step)
+            if not ok then
+                Reforge.last = "Error: " .. tostring(pause)
+                pause = 10
+            end
+            sleep(tonumber(pause) or 5, isAlive)
+        end
+    end)
+end
+
+function Reforge.statusText()
+    local text = Reforge.last
+    if Reforge.tier == "X" then
+        local chance = Game.Equip and tonumber(Game.Equip.XChance) or 0.00001
+        text = text .. string.format("\nX is about 1 in %s per roll: it will use up your ore", formatNumber(1 / chance))
+    end
+    return text
+end
+
+
+--========================--
+-- Raid --
+--========================--
+-- Checked in the spy log: Raid:InvokeServer("create", difficulty, boss) opens a party (state "lobby") and
+-- Raid:InvokeServer("start") starts it. Battle "state" has a "raid" table during a raid; Battle "raidend" { result, autoIn... }
+-- ends one, and autoIn means the game starts the next raid by itself.
+-- NOT in the log (taken from another script, so watch the status line): Setting:FireServer("raidAuto", true / false), which is
+-- what makes the game repeat a raid, "leave" to leave one, and Shared.Raid.List for the boss list.
+-- Boss Rush comes first: when it is ready the raid is left, and the raid starts again after the rush.
+function Raid.bossName(raid, id)
+    local def = type(raid) == "table" and type(raid.Bosses) == "table" and raid.Bosses[id]
+    if type(def) == "table" and def.name then
+        return tostring(def.name)
+    end
+    return prettyName((tostring(id):gsub("_", " ")))
+end
+
+-- adds the game's raid bosses to the boss list
+function Raid.populate()
+    for _ = 1, 40 do
+        if not App.alive then return end
+        local ready, raid = Modes.module("Raid", "Shared.Raid")
+        if ready then
+            if Raid.bossGroup and raid and type(raid.List) == "table" then
+                for _, id in ipairs(raid.List) do
+                    if type(id) == "string" then
+                        Raid.bossGroup.add(id, Raid.bossName(raid, id))
+                    end
+                end
+            end
+            return
+        end
+        task.wait(0.5)
+    end
+end
+
+-- the picked bosses and difficulties (numbers), in a fixed order
+function Raid.combos()
+    local bosses, diffs = sortedCopy(Raid.bosses), {}
+    for _, id in ipairs(sortedCopy(Raid.diffs)) do
+        local number = tonumber(tostring(id):match("^d(%d)$"))
+        if number then
+            table.insert(diffs, number)
+        end
+    end
+    if #bosses == 0 then bosses = { "raid_gun" } end
+    if #diffs == 0 then diffs = { 1 } end
+    return bosses, diffs
+end
+
+-- no more repeating, and out of the raid
+function Raid.leave()
+    Modes.setting("raidAuto", false)
+    local remote = Net.get("Raid")
+    if remote and remote:IsA("RemoteFunction") then
+        Net.invoke(remote, 8, "leave")
+    end
+    Raid.active = false
+    Raid.waitUntil = os.clock() + 5
+end
+
+function Raid.start(remote)
+    local result, reason = Net.invoke(remote, 8, "start")
+    return result and result.ok == true, reason or (result and result.msg)
+end
+
+-- the raid is over. When the game repeats it by itself (autoIn) and it was won there is nothing to do; otherwise leave,
+-- and after a loss wait a while before the next one
+function Raid.finish(info)
+    if not Raid.on then return end
+    Raid.seenAt = os.clock()
+    local won = info.result == "win"
+    if won and info.autoIn then
+        Raid.last = "Raid won, the next one starts by itself"
+        return
+    end
+    task.wait(0.5)
+    Raid.leave()
+    if won then
+        Raid.last = "Raid won, starting the next one"
+    else
+        Raid.waitUntil = os.clock() + 30
+        Raid.last = "Raid lost: waiting 30 s before the next one"
+    end
+end
+
+function Raid.attach()
+    if Raid.conn then return end
+    local remote = Net.get("Battle")
+    if not (remote and remote:IsA("RemoteEvent")) then return end
+    Raid.conn = connect(remote.OnClientEvent, function(kind, payload)
+        if type(payload) ~= "table" then return end
+        if kind == "state" then
+            Raid.active = payload.raid ~= nil
+            if Raid.active then
+                Raid.seenAt = os.clock()
+            end
+        elseif kind == "raidend" then
+            task.spawn(Raid.finish, payload)
+        end
+    end)
+end
+
+function Raid.detach()
+    if Raid.conn then
+        pcall(function() Raid.conn:Disconnect() end)
+        Raid.conn = nil
+    end
+end
+
+-- the one slow loop: starts a raid when none is running. returns seconds to sleep
+function Raid.step()
+    if Raid.active then
+        if os.clock() - Raid.seenAt < 120 then return 3 end
+        Raid.active = false -- nothing heard for two minutes: the end message was missed
+    end
+    if os.clock() < Raid.waitUntil then return 2 end
+    if Rush.on and (Rush.active or Rush.ready) then
+        Raid.last = "Waiting for Boss Rush"
+        return 3
+    end
+    local remote = Net.get("Raid")
+    if not (remote and remote:IsA("RemoteFunction")) then
+        Raid.last = "No Raid remote found"
+        return 30
+    end
+    local bosses, diffs = Raid.combos()
+    local combos = #bosses * #diffs
+    local turn = Raid.turn % combos
+    local boss = bosses[turn % #bosses + 1]
+    local diff = diffs[math.floor(turn / #bosses) + 1]
+    Raid.turn = Raid.turn + 1
+
+    local switched = Modes.useSlot(Modes.slots.raid)
+    Modes.setting("raidAuto", combos == 1) -- one pick: the game repeats it. Several: each raid ends so the next pick can start
+    local created, message = Net.invoke(remote, 8, "create", diff, boss)
+    local party = created and created.party
+    local started = false
+    local reason
+    if created and created.ok then
+        started, reason = Raid.start(remote)
+    elseif type(party) == "table" then
+        -- a party is already open: fight it, or start it when it waits in the lobby and is yours
+        if party.state == "fight" then
+            started = true
+        elseif party.state == "lobby" and tostring(party.leader) == tostring(Player.UserId) then
+            started, reason = Raid.start(remote)
+        else
+            Raid.last = "A raid party is already open (" .. tostring(party.state) .. ")"
+            Raid.waitUntil = os.clock() + 6
+            return 6
+        end
+    end
+    if started then
+        Raid.active, Raid.seenAt, Raid.fails = true, os.clock(), 0
+        Raid.runs = Raid.runs + 1
+        Raid.last = string.format("Raid started (%s, %s)%s", tostring(boss), Raid.diffNames[diff] or tostring(diff),
+            switched and "" or ", team slot not switched")
+        return 6
+    end
+    if created and created.ok then
+        Raid.leave() -- do not leave an open lobby behind
+    end
+    Raid.fails = Raid.fails + 1
+    Raid.last = "Raid: " .. tostring(reason or (created and created.msg) or message or "refused")
+    Raid.waitUntil = os.clock() + (Raid.fails >= 2 and 60 or 10)
+    return 5
+end
+
+function Raid.setOn(on)
+    on = on and true or false
+    if Raid.on == on then return end
+    Raid.on = on
+    stopLoop("raid")
+    if not on then
+        Raid.detach()
+        Raid.leave() -- no more repeating, and out of the raid
+        Raid.last = "Auto Raid is off"
+        task.spawn(Modes.useSlot, Modes.slots.infinite)
+        return
+    end
+    Raid.last = "Auto Raid is on"
+    pcall(Raid.attach)
+    startLoop("raid", function(isAlive)
+        while isAlive() and Raid.on do
+            local ok, pause = pcall(Raid.step)
+            if not ok then
+                Raid.last = "Error: " .. tostring(pause)
+                pause = 10
+            end
+            sleep(tonumber(pause) or 5, isAlive)
+        end
+    end)
+end
+
+function Raid.statusText()
+    return string.format("%s  |  raids started: %d", Raid.last, Raid.runs)
 end
 
 
@@ -3168,6 +4199,24 @@ function Save.load()
         rushId = type(raw.rushId) == "string" and #raw.rushId <= 40 and raw.rushId or nil,
         slotInfinite = type(raw.slotInfinite) == "number" and math.clamp(math.floor(raw.slotInfinite), 0, 9) or nil,
         slotRush = type(raw.slotRush) == "number" and math.clamp(math.floor(raw.slotRush), 0, 9) or nil,
+        slotRaid = type(raw.slotRaid) == "number" and math.clamp(math.floor(raw.slotRaid), 0, 9) or nil,
+        raid = cleanBool(raw.autoRaid),
+        raidBosses = cleanList(raw.raidBosses, nil, 20),
+        raidDiffs = cleanList(raw.raidDiffs, nil, 3),
+        crest = cleanBool(raw.autoCrest),
+        crestTarget = type(raw.crestTarget) == "number" and math.clamp(math.floor(raw.crestTarget), 3, 5) or nil,
+        crestChoice = type(raw.crestChoice) == "string" and #raw.crestChoice <= 30 and raw.crestChoice or nil,
+        crestChoices = cleanList(raw.crestChoices, nil, 20),
+        crestKeep = type(raw.crestKeep) == "number" and math.clamp(math.floor(raw.crestKeep), 0, 1000000) or nil,
+        crestManual = cleanBool(raw.crestManual),
+        crestUpgrade = cleanBool(raw.crestUpgrade),
+        resume = cleanBool(raw.resume),
+        crestHeroes = cleanList(raw.crestHeroes, nil, 30),
+        reforge = cleanBool(raw.autoReforge),
+        reforgeTier = (raw.reforgeTier == "A" or raw.reforgeTier == "S" or raw.reforgeTier == "X") and raw.reforgeTier or nil,
+        reforgeKeep = type(raw.reforgeKeep) == "number" and math.clamp(math.floor(raw.reforgeKeep), 0, 1000000) or nil,
+        reforgeManual = cleanBool(raw.reforgeManual),
+        reforgeGear = cleanList(raw.reforgeGear, nil, 40),
         food = cleanList(raw.food, nil, 4),
         foodStock = type(raw.foodStock) == "number" and math.clamp(math.floor(raw.foodStock), 0, 9999) or nil,
         hookGems = cleanBool(raw.hookGems),
@@ -3207,6 +4256,22 @@ function Save.signature()
         Rush.id,
         tostring(Modes.slots.infinite),
         tostring(Modes.slots.rush),
+        tostring(Modes.slots.raid),
+        tostring(Raid.on),
+        table.concat(sortedCopy(Raid.bosses), ","),
+        table.concat(sortedCopy(Raid.diffs), ","),
+        tostring(Crest.on),
+        table.concat(sortedCopy(Crest.choices), ","),
+        tostring(Crest.keep),
+        tostring(Crest.manual),
+        tostring(Crest.upgrade),
+        tostring(Resume.on),
+        table.concat(sortedCopy(Crest.picked), ","),
+        tostring(Reforge.on),
+        Reforge.tier,
+        tostring(Reforge.keep),
+        tostring(Reforge.manual),
+        table.concat(sortedCopy(Reforge.picked), ","),
         table.concat(Settings.food, "\n"),
         string.format("%.0f", Settings.foodStock),
         tostring(Hook.gemsOn),
@@ -3257,6 +4322,22 @@ function Save.flush()
             rushId = Rush.id,
             slotInfinite = Modes.slots.infinite,
             slotRush = Modes.slots.rush,
+            slotRaid = Modes.slots.raid,
+            autoRaid = Raid.on,
+            raidBosses = sortedCopy(Raid.bosses),
+            raidDiffs = sortedCopy(Raid.diffs),
+            autoCrest = Crest.on,
+            crestChoices = sortedCopy(Crest.choices),
+            crestKeep = Crest.keep,
+            crestManual = Crest.manual,
+            crestUpgrade = Crest.upgrade,
+            resume = Resume.on,
+            crestHeroes = sortedCopy(Crest.picked),
+            autoReforge = Reforge.on,
+            reforgeTier = Reforge.tier,
+            reforgeKeep = Reforge.keep,
+            reforgeManual = Reforge.manual,
+            reforgeGear = sortedCopy(Reforge.picked),
             food = Settings.food,
             foodStock = Settings.foodStock,
             hookGems = Hook.gemsOn,
@@ -3395,7 +4476,7 @@ local WIDTH = math.max(240, math.min(300, viewport.X - 20))
 local HEIGHT = math.max(180, math.min(460, viewport.Y - 70))
 local BAR_H = 36
 local TAB_H = 32
-local TAB_NAMES = { "Main", "Summon", "Food", "Discord", "Trade", "Modes" }
+local TAB_NAMES = { "Main", "Summon", "Food", "Discord", "Trade", "Modes", "Gear" }
 local BUBBLE_SIZE = 44 -- the floating circle shown while the window is minimized
 
 local main = new("Frame", {
@@ -3554,7 +4635,7 @@ for index, name in ipairs(TAB_NAMES) do
         BackgroundTransparency = 1,
         AutoButtonColor = false,
         Font = Enum.Font.GothamBold,
-        TextSize = 12,
+        TextSize = #TAB_NAMES > 6 and 11 or 12, -- seven tabs on a phone: a little smaller
         TextColor3 = C.sub,
         Text = name,
     })
@@ -3966,6 +5047,25 @@ if Saved then
     if Saved.rushId then Rush.id = Saved.rushId end
     if Saved.slotInfinite then Modes.slots.infinite = Saved.slotInfinite end
     if Saved.slotRush then Modes.slots.rush = Saved.slotRush end
+    if Saved.slotRaid then Modes.slots.raid = Saved.slotRaid end
+    if Saved.raidBosses and #Saved.raidBosses > 0 then Raid.bosses = Saved.raidBosses end
+    if Saved.raidDiffs and #Saved.raidDiffs > 0 then Raid.diffs = Saved.raidDiffs end
+    if Saved.crestChoices and #Saved.crestChoices > 0 then
+        Crest.choices = Saved.crestChoices
+    elseif Saved.crestChoice then
+        Crest.choices = { Saved.crestChoice }
+    elseif Saved.crestTarget then
+        Crest.choices = { "r" .. Saved.crestTarget }
+    end
+    if Saved.crestKeep then Crest.keep = Saved.crestKeep end
+    if Saved.crestManual ~= nil then Crest.manual = Saved.crestManual end
+    if Saved.crestUpgrade ~= nil then Crest.upgrade = Saved.crestUpgrade end
+    if Saved.resume ~= nil then Resume.on = Saved.resume end
+    if Saved.crestHeroes then Crest.picked = Saved.crestHeroes end
+    if Saved.reforgeTier then Reforge.tier = Saved.reforgeTier end
+    if Saved.reforgeKeep then Reforge.keep = Saved.reforgeKeep end
+    if Saved.reforgeManual ~= nil then Reforge.manual = Saved.reforgeManual end
+    if Saved.reforgeGear then Reforge.picked = Saved.reforgeGear end
 end
 if Saved and Saved.gate ~= nil then
     Settings.gate = Saved.gate
@@ -4517,14 +5617,36 @@ Rush.ui = switchRow("Auto Boss Rush", "Clears the picked rush, then back to Infi
 Rush.group = chipGroup("Boss Rush", { "bijuu" }, { Rush.id }, 1, function(list)
     if list[1] then Rush.id = list[1] end
 end)
+Resume.ui = switchRow("Return to the previous mode", "Each account goes back to what it was doing")
 Rush.status = makeLabel({
-    Parent = row(30),
+    Parent = row(58),
     Size = UDim2.fromScale(1, 1),
     TextSize = 11,
     TextColor3 = C.sub,
     TextWrapped = true,
     TextYAlignment = Enum.TextYAlignment.Top,
     Text = Rush.last,
+})
+
+section("Raid")
+Raid.ui = switchRow("Auto Raid", "Starts raids and keeps them going")
+Raid.bossGroup = chipGroup("Raid boss", { "raid_gun" }, Raid.bosses, 1, function(list)
+    Raid.bosses = list
+end, true)
+Raid.diffGroup = chipGroup("Difficulty", {}, Raid.diffs, 3, function(list)
+    Raid.diffs = list
+end, true)
+Raid.diffGroup.add("d1", "Normal")
+Raid.diffGroup.add("d2", "Nightmare")
+Raid.diffGroup.add("d3", "Abyss")
+Raid.status = makeLabel({
+    Parent = row(30),
+    Size = UDim2.fromScale(1, 1),
+    TextSize = 11,
+    TextColor3 = C.sub,
+    TextWrapped = true,
+    TextYAlignment = Enum.TextYAlignment.Top,
+    Text = Raid.statusText(),
 })
 
 section("Team slots (0 = leave the team alone)")
@@ -4538,6 +5660,65 @@ slotRushBox = numberRow("Boss Rush team slot", Modes.slots.rush, function(value)
     Modes.slots.rush = Modes.clampSlot(value)
     slotRushBox.Text = tostring(Modes.slots.rush)
 end)
+local slotRaidBox
+slotRaidBox = numberRow("Raid team slot", Modes.slots.raid, function(value)
+    Modes.slots.raid = Modes.clampSlot(value)
+    slotRaidBox.Text = tostring(Modes.slots.raid)
+end)
+
+-- Gear: Auto Crest and Auto Reforge
+usePage(7)
+section("Auto Crest")
+Crest.ui = switchRow("Auto Crest", "Rolls crests until each hero has the target")
+Crest.manualUi = switchRow("Only the picked heroes", "Off = every hero in your team")
+Crest.heroGroup = chipGroup("Heroes", {}, Crest.picked, 2, function(list)
+    Crest.picked = list
+end, true)
+Crest.targetGroup = chipGroup("Target crests (any of these)", {}, Crest.choices, 1, function(list)
+    Crest.choices = list
+end, true)
+Crest.targetGroup.add("r3", "Any Legendary or better")
+Crest.targetGroup.add("r4", "Any Mythic or better")
+Crest.targetGroup.add("r5", "Any Secret")
+Crest.upgradeUi = switchRow("Take better crests", "Off = only swap in crests you picked")
+local crestKeepBox
+crestKeepBox = numberRow("Keep tokens", Crest.keep, function(value)
+    Crest.keep = math.clamp(math.floor(value), 0, 1000000)
+    crestKeepBox.Text = tostring(Crest.keep)
+end)
+Crest.status = makeLabel({
+    Parent = row(58),
+    Size = UDim2.fromScale(1, 1),
+    TextSize = 11,
+    TextColor3 = C.sub,
+    TextWrapped = true,
+    TextYAlignment = Enum.TextYAlignment.Top,
+    Text = Crest.statusText(),
+})
+
+section("Auto Reforge")
+Reforge.ui = switchRow("Auto Reforge", "Rerolls gear until the target tier")
+Reforge.manualUi = switchRow("Only the picked gear", "Off = all gear your team wears")
+Reforge.gearGroup = chipGroup("Gear", {}, Reforge.picked, 1, function(list)
+    Reforge.picked = list
+end, true)
+Reforge.tierGroup = chipGroup("Target tier", { "A", "S", "X" }, { Reforge.tier }, 3, function(list)
+    if list[1] then Reforge.tier = list[1] end
+end)
+local reforgeKeepBox
+reforgeKeepBox = numberRow("Keep ore", Reforge.keep, function(value)
+    Reforge.keep = math.clamp(math.floor(value), 0, 1000000)
+    reforgeKeepBox.Text = tostring(Reforge.keep)
+end)
+Reforge.status = makeLabel({
+    Parent = row(44),
+    Size = UDim2.fromScale(1, 1),
+    TextSize = 11,
+    TextColor3 = C.sub,
+    TextWrapped = true,
+    TextYAlignment = Enum.TextYAlignment.Top,
+    Text = Reforge.statusText(),
+})
 
 local function syncSwitches()
     afkSwitch.draw(Afk.enabled)
@@ -4550,6 +5731,13 @@ local function syncSwitches()
     claimSwitch.draw(Claim.on)
     Replay.ui.draw(Replay.on) -- REPLAY
     Rush.ui.draw(Rush.on)
+    Resume.ui.draw(Resume.on)
+    Raid.ui.draw(Raid.on)
+    Crest.ui.draw(Crest.on)
+    Crest.manualUi.draw(Crest.manual)
+    Crest.upgradeUi.draw(Crest.upgrade)
+    Reforge.ui.draw(Reforge.on)
+    Reforge.manualUi.draw(Reforge.manual)
     hookGemSwitch.draw(Hook.gemsOn)
     hookGearSwitch.draw(Hook.gearOn)
     hookBagSwitch.draw(Hook.bagOn)
@@ -4565,7 +5753,8 @@ local function syncSwitches()
     Tabs.mark(3, Food.cook or Food.eat)
     Tabs.mark(4, Hook.gemsOn or Hook.gearOn or Hook.bagOn)
     Tabs.mark(5, Trade.send or Trade.accept)
-    Tabs.mark(6, Rush.on)
+    Tabs.mark(6, Rush.on or Raid.on)
+    Tabs.mark(7, Crest.on or Reforge.on)
 end
 
 -- Only the open tab is updated (the others are not on screen), one small function per tab.
@@ -4709,9 +5898,17 @@ end
 
 local function refreshModes()
     setText(Rush.status, Rush.statusText())
+    setText(Raid.status, Raid.statusText())
 end
 
-local refreshers = { refreshMain, refreshSummon, refreshFood, refreshDiscord, refreshTrade, refreshModes }
+local function refreshGear()
+    pcall(Crest.syncHeroes)
+    pcall(Reforge.syncGear)
+    setText(Crest.status, Crest.statusText())
+    setText(Reforge.status, Reforge.statusText())
+end
+
+local refreshers = { refreshMain, refreshSummon, refreshFood, refreshDiscord, refreshTrade, refreshModes, refreshGear }
 
 local function refresh()
     local update = refreshers[Tabs.active]
@@ -4772,6 +5969,44 @@ connect(Rush.ui.hit.Activated, function()
     Rush.setOn(not Rush.on)
     syncSwitches()
     refresh()
+end)
+
+connect(Resume.ui.hit.Activated, function()
+    Resume.on = not Resume.on
+    syncSwitches()
+end)
+
+connect(Raid.ui.hit.Activated, function()
+    Raid.setOn(not Raid.on)
+    syncSwitches()
+    refresh()
+end)
+
+connect(Crest.ui.hit.Activated, function()
+    Crest.setOn(not Crest.on)
+    syncSwitches()
+    refresh()
+end)
+
+connect(Reforge.ui.hit.Activated, function()
+    Reforge.setOn(not Reforge.on)
+    syncSwitches()
+    refresh()
+end)
+
+connect(Crest.manualUi.hit.Activated, function()
+    Crest.manual = not Crest.manual
+    syncSwitches()
+end)
+
+connect(Crest.upgradeUi.hit.Activated, function()
+    Crest.upgrade = not Crest.upgrade
+    syncSwitches()
+end)
+
+connect(Reforge.manualUi.hit.Activated, function()
+    Reforge.manual = not Reforge.manual
+    syncSwitches()
 end)
 
 connect(cookSwitch.hit.Activated, function()
@@ -5125,8 +6360,19 @@ if pick(Saved and Saved.replay, CONFIG.ReplayAutoStart) then -- REPLAY
     Replay.setOn(true)
 end
 task.spawn(Rush.populate) -- fills the rush list once the game's module is loaded
+task.spawn(Crest.populate) -- fills the crest list the same way
+task.spawn(Raid.populate) -- and the raid boss list
 if pick(Saved and Saved.rush, false) then
     Rush.setOn(true)
+end
+if pick(Saved and Saved.raid, false) then
+    Raid.setOn(true)
+end
+if pick(Saved and Saved.crest, false) then
+    Crest.setOn(true)
+end
+if pick(Saved and Saved.reforge, false) then
+    Reforge.setOn(true)
 end
 if pick(Saved and Saved.hookGems, false) then
     Hook.setGems(true)
