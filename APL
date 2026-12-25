@@ -48,11 +48,11 @@
       - Gem report every "Report every (min)" minutes: gems earned / spent, raid clears, average clear time,
         gems per clear and the estimated gems per hour / day (raids only). Earned = every increase of your gem count; clears =
         increases of the game's own "raids won" counter (data.raidWins).
-      - Secret gear alert, sent at once: a piece handed out by a raid result (the game's "raidend" message, its
-        item / secret entries) whose rarity is CONFIG.GearMinRarity or higher (7 = SECRET, 8 = DIVINE).
-        By default only raid results are looked at, so trades, the shop and other gear-bag changes never trigger it.
-        The optional "Gear bag check" switch also watches your gear bag (data.gear) for new pieces from ANY source
-        (infinite waves, story, bosses...), at the price of trades counting too. A piece is never announced twice.
+      - Secret gear alert, sent at once: a piece handed out by a fight, whose rarity is CONFIG.GearMinRarity or
+        higher (7 = SECRET, 8 = DIVINE). Read straight from the game's own messages, nothing is scanned: raids ("raidend",
+        its item / secret entries), Story stages ("storyend", its drops list) and boss drops ("drop", its item, and
+        "loot", its items list: the Secret Boss that shows up in Infinite). Boss Rush is not looked at. Trades, the shop
+        and other gear-bag changes never trigger it. A piece is never announced twice.
       - Messages go out one at a time through the executor's request function, and wait when Discord says so.
         The webhook URL is only accepted if it is a real Discord webhook address, it is never printed, and it is
         saved in the settings file in your workspace folder.
@@ -1594,9 +1594,6 @@ local Hook = {
     raidGems = 0,        -- gems paid by raid wins (exact, from the game's own raid result)
     waveGems = 0,        -- gems paid by infinite-wave clears (exact)
     battleConn = nil,    -- listener on Remotes.Battle while gem reports or gear alerts are on
-    bagOn = false,       -- also watch the gear bag (any source, trades included); only used while gearOn
-    gearReady = false,   -- the bag check's first look only sets its mark
-    gearMax = 0,         -- highest gear id number seen so far
     -- gear alerts: ids already announced (a piece is only announced once, whichever check sees it first)
     seenGear = {},
     seenGearCount = 0,
@@ -1819,8 +1816,31 @@ end
 -- The gems in those messages are the exact reward, so raid gems never have to be guessed from the balance
 -- (which also moves from salvaged gear, wave clears, gifts...). Only these two message kinds are looked at.
 function Hook.onBattle(kind, data)
-    if kind ~= "raidend" and kind ~= "cleared" then return end
+    if kind ~= "raidend" and kind ~= "cleared" and kind ~= "storyend" and kind ~= "drop" and kind ~= "loot" then return end
     if type(data) ~= "table" then return end
+    if kind == "drop" then
+        -- read in the game's own drop handler: the piece is data.item (its banner says SECRET DROP! / DIVINE DROP!)
+        if Hook.gearOn then
+            Hook.announcePiece(data.item, "Boss drop (Infinite Secret Boss)")
+        end
+        return
+    end
+    if kind == "loot" then
+        -- the game's loot handler walks data.items, a list of pieces
+        if Hook.gearOn and type(data.items) == "table" then
+            for _, piece in ipairs(data.items) do
+                Hook.announcePiece(piece, "Boss loot")
+            end
+        end
+        return
+    end
+    if kind == "storyend" then
+        -- checked in a spy log: { stage, diff, win, drops = { { id, t, r, l, s }... }, ... }
+        if Hook.gearOn then
+            Hook.rewardGear(data, string.format("Story stage %s (difficulty %s)", tostring(data.stage or "?"), tostring(data.diff or "?")))
+        end
+        return
+    end
     if kind == "cleared" then
         if Hook.gemsOn then
             Hook.waveGems = Hook.waveGems + (tonumber(data.gems) or 0)
@@ -1835,7 +1855,7 @@ function Hook.onBattle(kind, data)
         Hook.lastClear = now
     end
     if Hook.gearOn then
-        Hook.raidGear(data)
+        Hook.rewardGear(data, "Raid")
     end
 end
 
@@ -1851,28 +1871,40 @@ function Hook.firstSight(id)
     return true
 end
 
--- the pieces a raid result hands out: "item" (the normal drop) and "secret" (the extra secret piece).
--- Both are gear entries like the ones in your gear bag: { id, t = piece key, r = rarity, l = level, s = stats }.
-function Hook.raidGear(result)
+-- announces one gear piece (a gear entry like the ones in your bag: { id, t = piece key, r = rarity, l = level, s = stats })
+-- when its rarity is CONFIG.GearMinRarity or higher. A piece is never announced twice.
+function Hook.announcePiece(piece, where)
     local minRarity = tonumber(CONFIG.GearMinRarity) or 7
+    if type(piece) ~= "table" or (tonumber(piece.r) or 0) < minRarity then return end
+    if not Hook.valid(Hook.url) then return end
+    local id = type(piece.id) == "string" and piece.id or nil
+    if not Hook.firstSight(id) then return end
+    local data = Data.get() or {}
+    local owned = 0
+    if type(data.gear) == "table" then
+        for _, other in pairs(data.gear) do
+            if type(other) == "table" and (tonumber(other.r) or 0) >= minRarity then
+                owned = owned + 1
+            end
+        end
+    end
+    if not (id and type(data.gear) == "table" and data.gear[id]) then
+        owned = owned + 1 -- the new piece may not be in the gear bag yet
+    end
+    Hook.enqueue(Hook.gearEmbed(id, piece, data, owned, where), true)
+end
+
+-- the pieces a fight result hands out: single ones under "item" and "secret" (raids), lists under "drops" and "gear" (Story)
+function Hook.rewardGear(result, where)
+    if not Hook.valid(Hook.url) then return end
     for _, key in ipairs({ "item", "secret" }) do
-        local piece = result[key]
-        if type(piece) == "table" and (tonumber(piece.r) or 0) >= minRarity and Hook.valid(Hook.url) then
-            local id = type(piece.id) == "string" and piece.id or nil
-            if Hook.firstSight(id) then
-                local data = Data.get() or {}
-                local owned = 0
-                if type(data.gear) == "table" then
-                    for _, other in pairs(data.gear) do
-                        if type(other) == "table" and (tonumber(other.r) or 0) >= minRarity then
-                            owned = owned + 1
-                        end
-                    end
-                end
-                if not (id and type(data.gear) == "table" and data.gear[id]) then
-                    owned = owned + 1 -- the new piece may not be in the gear bag yet
-                end
-                Hook.enqueue(Hook.gearEmbed(id, piece, data, owned), true)
+        Hook.announcePiece(result[key], where)
+    end
+    for _, key in ipairs({ "drops", "gear" }) do
+        local list = result[key]
+        if type(list) == "table" then
+            for _, piece in ipairs(list) do
+                Hook.announcePiece(piece, where)
             end
         end
     end
@@ -1978,7 +2010,7 @@ local function statsText(equip, stats)
 end
 
 -- the message for one new secret (or better) piece
-function Hook.gearEmbed(id, item, data, owned)
+function Hook.gearEmbed(id, item, data, owned, where)
     local equip, raid = Game.Equip, Game.Raid
     local def = equip and type(equip.Defs) == "table" and equip.Defs[item.t] or nil
     local rarity = tonumber(item.r) or (type(def) == "table" and tonumber(def.r)) or 0
@@ -2005,6 +2037,7 @@ function Hook.gearEmbed(id, item, data, owned)
         field("Rarity", rarityName),
         field("Source", source),
         field("Level", "+" .. tostring(tonumber(item.l) or 0)),
+        field("Found in", tostring(where or "Fight result")),
     }
     if type(def) == "table" and def.pname then
         table.insert(fields, field("Passive", tostring(def.pname)))
@@ -2017,48 +2050,6 @@ function Hook.gearEmbed(id, item, data, owned)
     return Hook.base("🌟 " .. rarityName .. " GEAR DROP", RARITY_COLOR[rarity] or 0xC496FF, fields)
 end
 
--- optional bag check: looks for NEW gear pieces from any source. Gear ids are "g" plus a counter that only goes up,
--- so remembering the highest number seen is enough: no list that grows. The first look only sets that mark
--- (nothing is sent for old gear).
-function Hook.scanBag(data)
-    local gear = data.gear
-    if type(gear) ~= "table" then
-        return
-    end
-    local minRarity = tonumber(CONFIG.GearMinRarity) or 7
-    local top, owned, fresh = Hook.gearMax, 0, nil
-    for id, item in pairs(gear) do
-        if type(id) == "string" and type(item) == "table" then
-            local number = tonumber(string.match(id, "^g(%d+)$"))
-            local rarity = tonumber(item.r) or 0
-            if rarity >= minRarity then
-                owned = owned + 1
-            end
-            if number then
-                if Hook.gearReady and number > Hook.gearMax and rarity >= minRarity and (not fresh or #fresh < 5) then
-                    fresh = fresh or {}
-                    table.insert(fresh, { id = id, item = item })
-                end
-                if number > top then
-                    top = number
-                end
-            end
-        end
-    end
-    Hook.gearMax = top
-    if not Hook.gearReady then
-        Hook.gearReady = true
-        return
-    end
-    if fresh and Hook.valid(Hook.url) then
-        for _, entry in ipairs(fresh) do
-            if Hook.firstSight(entry.id) then -- a raid result may have announced it already
-                Hook.enqueue(Hook.gearEmbed(entry.id, entry.item, data, owned), true)
-            end
-        end
-    end
-end
-
 -- one look at your data. returns seconds to wait
 function Hook.trackStep()
     if not (Hook.gemsOn or Hook.gearOn) then
@@ -2067,9 +2058,8 @@ function Hook.trackStep()
     if not Hook.battleConn then
         pcall(Hook.attachBattle) -- the remote may not have been there yet when the switch was restored
     end
-    local bagWatch = Hook.gearOn and Hook.bagOn
-    if not (Hook.gemsOn or bagWatch) then
-        return Hook.battleConn and 5 or 2 -- gear alerts come from the raid results: nothing to poll
+    if not Hook.gemsOn then
+        return Hook.battleConn and 5 or 2 -- gear alerts come from the fight messages: nothing to poll
     end
     local data = Data.get()
     if not data then
@@ -2110,9 +2100,6 @@ function Hook.trackStep()
             Hook.report()
         end
     end
-    if bagWatch then
-        Hook.scanBag(data)
-    end
     return 1
 end
 
@@ -2143,14 +2130,7 @@ end
 function Hook.setGear(on)
     if Hook.gearOn == on then return end
     Hook.gearOn = on
-    Hook.gearReady = false -- the bag check's next look only sets the mark again
     Hook.syncBattle()
-end
-
-function Hook.setBag(on)
-    if Hook.bagOn == on then return end
-    Hook.bagOn = on
-    Hook.gearReady = false
 end
 
 --========================--
@@ -3175,6 +3155,21 @@ local Raid = {
 }
 Raid.diffNames = { [1] = "Normal", [2] = "Nightmare", [3] = "Abyss" }
 
+-- THIS account's part in a raid group (see the Raid groups section). Per account, never shared between clones.
+local Group = {
+    role = "solo",                -- "solo" (the plain Auto Raid), "host" or "join"
+    group = 1,                    -- 1 or 2
+    boss = "raid_gun", diff = 1,  -- what a host opens
+    picks = {},                   -- the unit to bring, per role and group: host1, join1, host2, join2
+    party = nil,                  -- the party this account is in, from the game's own Party messages
+    conn = nil, uiReady = false, shownKey = nil,
+    announcedAt = 0, waitSince = 0, partyId = nil, partySince = 0,
+    fails = 0, strangers = 0, pickAt = 0, pickRefused = nil, hostSeen = nil,
+    file = "AntiAfkRaidRole_" .. tostring(Player.UserId) .. ".json",
+    fileOk = typeof(writefile) == "function" and typeof(readfile) == "function",
+    last = "",
+}
+
 local Rush = {
     on = false,
     id = "bijuu",       -- the rush to run (the one seen in the log); the list is filled from the game's own data
@@ -3328,7 +3323,7 @@ function Rush.step()
         return 2
     end
     local snap = Resume.on and Resume.capture() or nil
-    if Raid.on and Raid.active then
+    if Raid.on and (Raid.active or Group.party) then
         Rush.last = "Leaving the raid for Boss Rush"
         Raid.leave()
         task.wait(1.5)
@@ -3966,10 +3961,11 @@ function Raid.populate()
         if not App.alive then return end
         local ready, raid = Modes.module("Raid", "Shared.Raid")
         if ready then
-            if Raid.bossGroup and raid and type(raid.List) == "table" then
+            if raid and type(raid.List) == "table" then
                 for _, id in ipairs(raid.List) do
                     if type(id) == "string" then
-                        Raid.bossGroup.add(id, Raid.bossName(raid, id))
+                        if Raid.bossGroup then Raid.bossGroup.add(id, Raid.bossName(raid, id)) end
+                        if Group.bossGroup then Group.bossGroup.add(id, Raid.bossName(raid, id)) end
                     end
                 end
             end
@@ -4001,6 +3997,7 @@ function Raid.leave()
         Net.invoke(remote, 8, "leave")
     end
     Raid.active = false
+    Group.party, Group.fails = nil, 0
     Raid.waitUntil = os.clock() + 5
 end
 
@@ -4015,7 +4012,7 @@ function Raid.finish(info)
     if not Raid.on then return end
     Raid.seenAt = os.clock()
     local won = info.result == "win"
-    if won and info.autoIn then
+    if won and info.autoIn and Group.role == "solo" then
         Raid.last = "Raid won, the next one starts by itself"
         return
     end
@@ -4067,6 +4064,8 @@ function Raid.step()
         Raid.last = "No Raid remote found"
         return 30
     end
+    if Group.role == "host" then return Group.hostStep(remote) end
+    if Group.role == "join" then return Group.joinStep(remote) end
     local bosses, diffs = Raid.combos()
     local combos = #bosses * #diffs
     local turn = Raid.turn % combos
@@ -4117,6 +4116,8 @@ function Raid.setOn(on)
     stopLoop("raid")
     if not on then
         Raid.detach()
+        Group.detach()
+        Group.unannounce()
         Raid.leave() -- no more repeating, and out of the raid
         Raid.last = "Auto Raid is off"
         task.spawn(Modes.useSlot, Modes.slots.infinite)
@@ -4124,6 +4125,9 @@ function Raid.setOn(on)
     end
     Raid.last = "Auto Raid is on"
     pcall(Raid.attach)
+    if Group.role ~= "solo" then
+        pcall(Group.attach)
+    end
     startLoop("raid", function(isAlive)
         while isAlive() and Raid.on do
             local ok, pause = pcall(Raid.step)
@@ -4137,9 +4141,392 @@ function Raid.setOn(on)
 end
 
 function Raid.statusText()
-    return string.format("%s  |  raids started: %d", Raid.last, Raid.runs)
+    local text = (Group.role ~= "solo" and Group.last ~= "") and Group.last or Raid.last
+    return string.format("%s  |  raids started: %d", text, Raid.runs)
 end
 
+
+--========================--
+-- Raid groups: several accounts, each with its own role --
+--========================--
+-- Checked in a spy log of the real game (two accounts, same server):
+--   * Raid:InvokeServer("list") -> { ok, parties = { { id, boss, diff, leader (name), leaderId (UserId), n (members) } } }: the open
+--     parties of THIS Roblox server only, so all the accounts of a group have to be in the same server.
+--   * Raid:InvokeServer("join", partyId) joins; "pick", hero sets the unit this member brings (it is back to the default after a
+--     leave / create, so it is sent again every time); "leave", "create", diff, boss and "start" as before.
+--   * The game pushes the whole party to its members: Party message ("party", partyTable) with members = { { id, name, leader, pick,
+--     power, team } }, state = "lobby" / "fight", leader = the leader's UserId.
+-- Everything that belongs to one account is kept in THAT account's own file (named by UserId), so 8 clones that share a workspace never
+-- overwrite each other: AntiAfkRaidRole_<UserId>.json holds its role, group, boss, difficulty and units. Each group's host writes one
+-- small file about itself, AntiAfkRaidHost_G<group>.json, that only that group's joiners read. Neither goes into the shared settings.
+-- The game decides what is true: a host starts only when the party the game reports has exactly 4 members, all of them accounts of
+-- its own group. Joiners never create a party.
+-- NOT in the log: a 4-player start, and kicking someone, so a stranger who got in makes the host leave and open a new party.
+
+local function readJson(name)
+    if not Group.fileOk then return nil end
+    if typeof(isfile) == "function" then
+        local okFile, exists = pcall(isfile, name)
+        if not (okFile and exists) then return nil end
+    end
+    local okRead, text = pcall(readfile, name)
+    if not (okRead and type(text) == "string") then return nil end
+    local okDecode, raw = pcall(HttpService.JSONDecode, HttpService, text)
+    return okDecode and type(raw) == "table" and raw or nil
+end
+
+local function writeJson(name, value)
+    if not Group.fileOk then return end
+    local okEncode, text = pcall(HttpService.JSONEncode, HttpService, value)
+    if okEncode then
+        pcall(writefile, name, text)
+    end
+end
+
+function Group.key()
+    return Group.role .. tostring(Group.group)
+end
+
+function Group.save()
+    writeJson(Group.file, {
+        userId = Player.UserId, role = Group.role, group = Group.group,
+        boss = Group.boss, diff = Group.diff, picks = Group.picks, at = os.time(),
+    })
+end
+
+function Group.load()
+    local raw = readJson(Group.file)
+    if not raw or tonumber(raw.userId) ~= Player.UserId then return end -- only this account's own file
+    if raw.role == "solo" or raw.role == "host" or raw.role == "join" then Group.role = raw.role end
+    if raw.group == 1 or raw.group == 2 then Group.group = raw.group end
+    if type(raw.boss) == "string" and #raw.boss <= 40 then Group.boss = raw.boss end
+    if type(raw.diff) == "number" then Group.diff = math.clamp(math.floor(raw.diff), 1, 3) end
+    if type(raw.picks) == "table" then
+        for _, key in ipairs({ "host1", "host2", "join1", "join2" }) do
+            local hero = raw.picks[key]
+            if type(hero) == "string" and #hero <= 30 then
+                Group.picks[key] = hero
+            end
+        end
+    end
+end
+
+pcall(Group.load)
+
+function Group.hostFile(group)
+    return "AntiAfkRaidHost_G" .. tostring(group) .. ".json"
+end
+
+-- the host says who it is, which server it is in and that it is alive (rewritten every 30 s)
+function Group.announce()
+    writeJson(Group.hostFile(Group.group), {
+        group = Group.group, hostId = Player.UserId, hostName = Player.Name, jobId = game.JobId,
+        boss = Group.boss, diff = Group.diff, at = os.time(),
+    })
+    Group.announcedAt = os.clock()
+end
+
+-- takes the host file away, but only if it is this account's own
+function Group.unannounce()
+    local current = readJson(Group.hostFile(Group.group))
+    if current and tonumber(current.hostId) == Player.UserId then
+        if typeof(delfile) == "function" then
+            pcall(delfile, Group.hostFile(Group.group))
+        else
+            writeJson(Group.hostFile(Group.group), {})
+        end
+    end
+end
+
+-- the host of this group, checked: it must be alive, not this account, and in the same server. returns host, or nil and why
+function Group.readHost()
+    local now = os.clock()
+    if Group.hostSeen and now - Group.hostSeen.at < 2 then
+        return Group.hostSeen.host, Group.hostSeen.why
+    end
+    local raw = readJson(Group.hostFile(Group.group))
+    local host, why
+    if not raw or not raw.hostId then
+        why = "no host announced yet"
+    elseif tonumber(raw.hostId) == Player.UserId then
+        why = "this account is the host"
+    elseif os.time() - (tonumber(raw.at) or 0) > 90 then
+        why = "the host has not shown up lately"
+    elseif tostring(raw.jobId) ~= tostring(game.JobId) then
+        why = tostring(raw.hostName or "the host") .. " is in another server"
+    else
+        host = { id = tonumber(raw.hostId), name = tostring(raw.hostName or "the host") }
+    end
+    Group.hostSeen = { at = now, host = host, why = why }
+    return host, why
+end
+
+-- the UserIds of every account that is set up for this group (host and joiners), or nil when this executor cannot list files
+function Group.roster()
+    if typeof(listfiles) ~= "function" then return nil end
+    local files
+    for _, root in ipairs({ "", "." }) do
+        local ok, list = pcall(listfiles, root)
+        if ok and type(list) == "table" then
+            files = list
+            break
+        end
+    end
+    if not files then return nil end
+    local allowed = { [Player.UserId] = true }
+    for _, path in ipairs(files) do
+        local id = tostring(path):match("AntiAfkRaidRole_(%d+)%.json$")
+        if id then
+            local okRead, text = pcall(readfile, path)
+            if okRead and type(text) == "string" then
+                local okDecode, raw = pcall(HttpService.JSONDecode, HttpService, text)
+                if okDecode and type(raw) == "table" and tonumber(raw.group) == Group.group
+                    and (raw.role == "host" or raw.role == "join") then
+                    allowed[tonumber(id)] = true
+                end
+            end
+        end
+    end
+    return allowed
+end
+
+-- the party this account is in: the newest one the game reported that lists this account
+function Group.setParty(party)
+    if type(party) == "table" and type(party.members) == "table" then
+        for _, member in ipairs(party.members) do
+            if type(member) == "table" and tonumber(member.id) == Player.UserId then
+                if party.id ~= Group.partyId then
+                    Group.partyId, Group.partySince = party.id, os.clock()
+                end
+                Group.party = party
+                return
+            end
+        end
+    end
+    Group.party, Group.partyId = nil, nil
+end
+
+function Group.attach()
+    if Group.conn then return end
+    local remote = Net.get("Party")
+    if not (remote and remote:IsA("RemoteEvent")) then return end
+    Group.conn = connect(remote.OnClientEvent, function(kind, payload)
+        if kind == "party" then
+            Group.setParty(payload)
+        end
+    end)
+end
+
+function Group.detach()
+    disconnect(Group.conn)
+    Group.conn = nil
+end
+
+-- the unit this account brings: sent after every create / join, and again if the party shows something else
+function Group.sendPick(remote)
+    local want = Group.picks[Group.key()]
+    local party = Group.party
+    if not (want and party) or Group.pickRefused == want then return end
+    local mine
+    for _, member in ipairs(party.members or {}) do
+        if type(member) == "table" and tonumber(member.id) == Player.UserId then
+            mine = member
+        end
+    end
+    if not mine or mine.pick == want or os.clock() - Group.pickAt < 3 then return end
+    Group.pickAt = os.clock()
+    local result = Net.invoke(remote, 8, "pick", want)
+    if result and result.ok then
+        Group.setParty(result.party)
+    else
+        Group.pickRefused = want -- the game said no (the unit is not in this team): do not keep asking
+        Group.last = "Could not bring " .. tostring(want) .. ": " .. tostring(result and result.msg or "refused")
+    end
+end
+
+-- the host: opens the party, waits until the game shows 4 members of this group, then starts
+function Group.hostStep(remote)
+    local party = Group.party
+    if party and tonumber(party.leader) ~= Player.UserId then
+        Group.last = "In someone else's party: leaving"
+        Raid.leave()
+        return 3
+    end
+    if not party then
+        local current = readJson(Group.hostFile(Group.group))
+        if current and tonumber(current.hostId) ~= Player.UserId and os.time() - (tonumber(current.at) or 0) < 90 then
+            Group.last = string.format("Group %d already has a host (%s). Only one account can host it", Group.group, tostring(current.hostName))
+            return 10
+        end
+        Modes.useSlot(Modes.slots.raid)
+        Modes.setting("raidAuto", false) -- a group opens a new party every round
+        local created, message = Net.invoke(remote, 8, "create", Group.diff, Group.boss)
+        local opened = created and type(created.party) == "table" and created.party
+        if opened and tonumber(opened.leader) == Player.UserId then
+            Group.setParty(opened)
+            Group.waitSince, Group.fails = os.clock(), 0
+            Group.announce()
+            Group.sendPick(remote)
+            Group.last = string.format("Group %d: party open, waiting for joiners (1 of 4)", Group.group)
+            return 2
+        end
+        Group.fails = Group.fails + 1
+        Group.last = "Group host: " .. tostring((created and created.msg) or message or "could not open a party")
+        Raid.waitUntil = os.clock() + (Group.fails >= 2 and 60 or 10)
+        return 5
+    end
+    if party.state ~= "lobby" then return 3 end
+    if os.clock() - Group.announcedAt > 30 then
+        Group.announce()
+    end
+    Group.sendPick(remote)
+    local members = type(party.members) == "table" and party.members or {}
+    if #members < 4 then
+        if os.clock() - Group.waitSince > 300 then
+            Group.last = "Nobody joined for 5 minutes: starting over"
+            Raid.leave()
+            return 5
+        end
+        Group.last = string.format("Group %d: waiting for joiners (%d of 4)", Group.group, #members)
+        return 2
+    end
+    -- full: every member has to be one of this group's own accounts
+    local allowed = Group.roster()
+    if allowed then
+        for _, member in ipairs(members) do
+            if type(member) == "table" and not allowed[tonumber(member.id)] then
+                Group.strangers = Group.strangers + 1
+                Group.last = string.format("%s is not in group %d: opening a new party", tostring(member.name), Group.group)
+                Raid.leave()
+                Raid.waitUntil = os.clock() + (Group.strangers >= 3 and 60 or 5)
+                return 5
+            end
+        end
+    end
+    local started, reason = Raid.start(remote)
+    if started then
+        Group.strangers, Group.fails = 0, 0
+        Raid.active, Raid.seenAt = true, os.clock()
+        Raid.runs = Raid.runs + 1
+        Group.last = string.format("Group %d: raid started with 4 players", Group.group)
+        return 6
+    end
+    Group.fails = Group.fails + 1
+    Group.last = "Start refused: " .. tostring(reason or "no reason given")
+    if Group.fails >= 3 then
+        Raid.leave() -- start over with a fresh party
+    end
+    return 3
+end
+
+-- a joiner: finds its group's host, joins that party and sends its unit. It never creates a party
+function Group.joinStep(remote)
+    local host, why = Group.readHost()
+    local party = Group.party
+    if party then
+        if host and tonumber(party.leader) == host.id then
+            if party.state == "lobby" and os.clock() - Group.partySince > 420 then
+                Group.last = "Waited 7 minutes in the lobby: rejoining"
+                Raid.leave()
+                return 5
+            end
+            Group.sendPick(remote)
+            Group.last = string.format("Group %d: in %s's party (%d of 4), waiting for the start",
+                Group.group, host.name, type(party.members) == "table" and #party.members or 0)
+            return 2
+        end
+        Group.last = "In a party that is not the host's: leaving"
+        Raid.leave()
+        return 3
+    end
+    if not host then
+        Group.last = string.format("Group %d: %s", Group.group, tostring(why))
+        return 4
+    end
+    local list, message = Net.invoke(remote, 8, "list")
+    local found
+    if list and list.ok and type(list.parties) == "table" then
+        for _, entry in ipairs(list.parties) do
+            if type(entry) == "table" and tonumber(entry.leaderId) == host.id then
+                found = entry
+                break
+            end
+        end
+    end
+    if not found then
+        Group.last = string.format("Group %d: waiting for %s's party (%s)", Group.group, host.name, tostring((list and list.msg) or message or "not open yet"))
+        return 3
+    end
+    if (tonumber(found.n) or 0) >= 4 then
+        Group.last = string.format("Group %d: %s's party is already full", Group.group, host.name)
+        return 5
+    end
+    Modes.useSlot(Modes.slots.raid)
+    local joined, msg = Net.invoke(remote, 8, "join", found.id)
+    if joined and joined.ok and type(joined.party) == "table" and tonumber(joined.party.leader) == host.id then
+        Group.setParty(joined.party)
+        Group.fails = 0
+        Group.sendPick(remote)
+        Group.last = string.format("Group %d: joined %s's party", Group.group, host.name)
+        return 2
+    end
+    Group.fails = Group.fails + 1
+    Group.last = "Could not join: " .. tostring((joined and joined.msg) or msg or "refused")
+    return Group.fails >= 3 and 30 or 5
+end
+
+function Group.setRole(role)
+    if (role ~= "solo" and role ~= "host" and role ~= "join") or Group.role == role then return end
+    if Group.role == "host" then Group.unannounce() end
+    Group.role, Group.party, Group.last, Group.pickRefused = role, nil, "", nil
+    Group.save()
+    if Raid.on then
+        task.spawn(function()
+            Raid.leave() -- out of any party of the old role
+            if role == "solo" then Group.detach() else pcall(Group.attach) end
+        end)
+    end
+end
+
+function Group.setGroup(number)
+    if (number ~= 1 and number ~= 2) or Group.group == number then return end
+    if Group.role == "host" then Group.unannounce() end
+    Group.group, Group.party, Group.last, Group.pickRefused, Group.hostSeen = number, nil, "", nil, nil
+    Group.save()
+    if Raid.on and Group.role ~= "solo" then
+        task.spawn(Raid.leave)
+    end
+end
+
+function Group.setPick(hero)
+    Group.picks[Group.key()] = (hero ~= "-") and hero or nil
+    Group.pickRefused = nil
+    Group.save()
+end
+
+-- unit buttons: the heroes of your current team, plus whatever was picked before. The picked one follows role and group
+function Group.syncUnits()
+    local group = Group.unitGroup
+    if not group then return end
+    local data = Data.get()
+    local inTeam = {}
+    if data and type(data.team) == "table" then
+        for _, hero in ipairs(data.team) do
+            if type(hero) == "string" and hero ~= "" then
+                inTeam[hero] = true
+                group.add(hero, prettyName(hero))
+            end
+        end
+    end
+    local want = Group.picks[Group.key()] or "-"
+    for _, option in ipairs(group.options) do
+        group.setVisible(option, option == "-" or inTeam[option] == true or option == want)
+    end
+    if Group.shownKey ~= Group.key() then
+        Group.shownKey = Group.key()
+        group.set({ want })
+    end
+end
 
 --========================--
 -- Story: replay a stage the moment it ends --
@@ -4327,7 +4714,6 @@ function Save.load()
         foodStock = type(raw.foodStock) == "number" and math.clamp(math.floor(raw.foodStock), 0, 9999) or nil,
         hookGems = cleanBool(raw.hookGems),
         hookGear = cleanBool(raw.hookGear),
-        hookBag = cleanBool(raw.hookBag),
         tradeSend = cleanBool(raw.tradeSend),
         tradeAccept = cleanBool(raw.tradeAccept),
         tradeTarget = type(raw.tradeTarget) == "string" and #raw.tradeTarget <= 40 and raw.tradeTarget or nil,
@@ -4386,7 +4772,6 @@ function Save.signature()
         string.format("%.0f", Settings.foodStock),
         tostring(Hook.gemsOn),
         tostring(Hook.gearOn),
-        tostring(Hook.bagOn),
         tostring(Trade.send),
         tostring(Trade.accept),
         Trade.target,
@@ -4456,7 +4841,6 @@ function Save.flush()
             foodStock = Settings.foodStock,
             hookGems = Hook.gemsOn,
             hookGear = Hook.gearOn,
-            hookBag = Hook.bagOn,
             tradeSend = Trade.send,
             tradeAccept = Trade.accept,
             tradeTarget = Trade.target,
@@ -5102,6 +5486,16 @@ local function chipGroup(title, options, defaults, columns, onChange, multi)
         end
     end
 
+    -- sets the picks from code (does not call onChange)
+    function group.set(list)
+        group.selected = {}
+        for _, option in ipairs(list) do
+            group.selected[option] = true
+            if not multi then break end
+        end
+        restyle()
+    end
+
     for _, option in ipairs(options) do
         group.add(option)
     end
@@ -5345,7 +5739,6 @@ usePage(4)
 section("Alerts")
 local hookGemSwitch = switchRow("Gem reports", "Earnings every interval")
 local hookGearSwitch = switchRow("Secret gear alerts", "Sent the moment it drops")
-local hookBagSwitch = switchRow("Gear bag check", "Any source, trades count too")
 
 section("Setup")
 local reportBox
@@ -5757,7 +6150,7 @@ Raid.diffGroup.add("d1", "Normal")
 Raid.diffGroup.add("d2", "Nightmare")
 Raid.diffGroup.add("d3", "Abyss")
 Raid.status = makeLabel({
-    Parent = row(30),
+    Parent = row(44),
     Size = UDim2.fromScale(1, 1),
     TextSize = 11,
     TextColor3 = C.sub,
@@ -5765,6 +6158,40 @@ Raid.status = makeLabel({
     TextYAlignment = Enum.TextYAlignment.Top,
     Text = Raid.statusText(),
 })
+
+section("Raid group (this account only)")
+Group.roleGroup = chipGroup("Role", {}, { Group.role }, 1, function(list)
+    if Group.uiReady and list[1] then Group.setRole(list[1]) end
+end)
+Group.roleGroup.add("solo", "Solo (no group)")
+Group.roleGroup.add("host", "Group host")
+Group.roleGroup.add("join", "Group joiner")
+Group.numberGroup = chipGroup("Group", {}, { tostring(Group.group) }, 2, function(list)
+    if Group.uiReady and list[1] then Group.setGroup(tonumber(list[1])) end
+end)
+Group.numberGroup.add("1", "Group 1")
+Group.numberGroup.add("2", "Group 2")
+Group.bossGroup = chipGroup("Host: raid boss", { Group.boss }, { Group.boss }, 1, function(list)
+    if Group.uiReady and list[1] then
+        Group.boss = list[1]
+        Group.save()
+    end
+end)
+Group.diffGroup = chipGroup("Host: difficulty", {}, { "d" .. tostring(Group.diff) }, 3, function(list)
+    local number = list[1] and tonumber(tostring(list[1]):match("^d(%d)$"))
+    if Group.uiReady and number then
+        Group.diff = number
+        Group.save()
+    end
+end)
+Group.diffGroup.add("d1", "Normal")
+Group.diffGroup.add("d2", "Nightmare")
+Group.diffGroup.add("d3", "Abyss")
+Group.unitGroup = chipGroup("Unit to bring", {}, { "-" }, 2, function(list)
+    if Group.uiReady and list[1] then Group.setPick(list[1]) end
+end)
+Group.unitGroup.add("-", "Game default")
+Group.uiReady = true
 
 section("Story")
 Story.ui = switchRow("Auto Story replay", "Starts the next run the moment a stage ends")
@@ -5875,7 +6302,6 @@ local function syncSwitches()
     Reforge.manualUi.draw(Reforge.manual)
     hookGemSwitch.draw(Hook.gemsOn)
     hookGearSwitch.draw(Hook.gearOn)
-    hookBagSwitch.draw(Hook.bagOn)
     tradeSendSwitch.draw(Trade.send)
     tradeAcceptSwitch.draw(Trade.accept)
     tradeWornSwitch.draw(Trade.includeWorn)
@@ -5886,7 +6312,7 @@ local function syncSwitches()
     Tabs.mark(1, Afk.enabled or Fps.enabled or Claim.on or Replay.on)
     Tabs.mark(2, Summon.auto or Summon.free)
     Tabs.mark(3, Food.cook or Food.eat)
-    Tabs.mark(4, Hook.gemsOn or Hook.gearOn or Hook.bagOn)
+    Tabs.mark(4, Hook.gemsOn or Hook.gearOn)
     Tabs.mark(5, Trade.send or Trade.accept)
     Tabs.mark(6, Rush.on or Raid.on or Story.on)
     Tabs.mark(7, Crest.on or Reforge.on)
@@ -6035,6 +6461,7 @@ local function refreshModes()
     setText(Rush.status, Rush.statusText())
     setText(Raid.status, Raid.statusText())
     setText(Story.status, Story.statusText())
+    pcall(Group.syncUnits)
 end
 
 local function refreshGear()
@@ -6168,11 +6595,6 @@ end)
 
 connect(hookGearSwitch.hit.Activated, function()
     Hook.setGear(not Hook.gearOn)
-    syncSwitches()
-end)
-
-connect(hookBagSwitch.hit.Activated, function()
-    Hook.setBag(not Hook.bagOn)
     syncSwitches()
 end)
 
@@ -6530,9 +6952,6 @@ if pick(Saved and Saved.reforge, false) then
 end
 if pick(Saved and Saved.hookGems, false) then
     Hook.setGems(true)
-end
-if pick(Saved and Saved.hookBag, false) then
-    Hook.setBag(true)
 end
 if pick(Saved and Saved.hookGear, false) then
     Hook.setGear(true)
