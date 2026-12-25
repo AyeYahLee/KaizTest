@@ -3165,6 +3165,10 @@ local Group = {
     conn = nil, uiReady = false, shownKey = nil,
     announcedAt = 0, waitSince = 0, partyId = nil, partySince = 0,
     fails = 0, strangers = 0, pickAt = 0, pickRefused = nil, hostSeen = nil,
+    roundEndedAt = 0,             -- when the last raid ended while we stayed in the party (0 = no round is waiting for the next one)
+    autoDue = nil,                -- when the game said it starts the next raid (os.clock time)
+    stayWait = 90,                -- seconds to wait after that before going back to leaving and re-forming the party
+    partySetAt = 0, checkedAt = 0, lastHost = nil,
     file = "AntiAfkRaidRole_" .. tostring(Player.UserId) .. ".json",
     fileOk = typeof(writefile) == "function" and typeof(readfile) == "function",
     last = "",
@@ -3998,6 +4002,7 @@ function Raid.leave()
     end
     Raid.active = false
     Group.party, Group.fails = nil, 0
+    Group.roundEndedAt, Group.autoDue = 0, nil
     Raid.waitUntil = os.clock() + 5
 end
 
@@ -4014,6 +4019,16 @@ function Raid.finish(info)
     local won = info.result == "win"
     if won and info.autoIn and Group.role == "solo" then
         Raid.last = "Raid won, the next one starts by itself"
+        return
+    end
+    if Group.role ~= "solo" then
+        -- group: nobody leaves. The game keeps the party and starts the next raid by itself (Auto Raid is on for the host).
+        -- If the next raid never comes, the host and the joiners go back to leaving and re-forming
+        -- (see Group.stayWait in hostStep / joinStep).
+        Group.roundEndedAt = os.clock()
+        Group.autoDue = Group.autoDue or (tonumber(info.autoIn) and (os.clock() + tonumber(info.autoIn)) or nil)
+        Raid.last = (won and "Raid won" or "Raid lost") .. ": staying in the party for the next one"
+        Group.last = Raid.last
         return
     end
     task.wait(0.5)
@@ -4036,6 +4051,9 @@ function Raid.attach()
             Raid.active = payload.raid ~= nil
             if Raid.active then
                 Raid.seenAt = os.clock()
+                -- a raid is running: the next round did start. The lobby clocks start again when it is over
+                Group.roundEndedAt, Group.autoDue = 0, nil
+                Group.partySince, Group.waitSince = os.clock(), os.clock()
             end
         elseif kind == "raidend" then
             task.spawn(Raid.finish, payload)
@@ -4050,6 +4068,9 @@ end
 
 -- the one slow loop: starts a raid when none is running. returns seconds to sleep
 function Raid.step()
+    if Group.role == "host" and Group.party and os.clock() - Group.announcedAt > 30 then
+        Group.announce() -- keep the host file fresh during a raid too: the joiners read it between rounds
+    end
     if Raid.active then
         if os.clock() - Raid.seenAt < 120 then return 3 end
         Raid.active = false -- nothing heard for two minutes: the end message was missed
@@ -4162,6 +4183,11 @@ end
 -- The game decides what is true: a host starts only when the party the game reports has exactly 4 members, all of them accounts of
 -- its own group. Joiners never create a party.
 -- NOT in the log: a 4-player start, and kicking someone, so a stranger who got in makes the host leave and open a new party.
+-- STAY MODE (from the game's own client code, and seen working in a 4-player group): the game keeps the party after a raid.
+--   * The leader's setting "raidAuto" is the party's "auto" flag: the lobby says "it starts again after every result".
+--   * The Party event also sends "auto" (seconds until the next raid) and "closed" (the party is gone, with a reason).
+--   * So the host keeps Auto Raid ON and nobody leaves. If the next raid has not started 90 s after the game's own countdown,
+--     the old way takes over again (start from the lobby, or leave and open a fresh party).
 
 local function readJson(name)
     if not Group.fileOk then return nil end
@@ -4257,6 +4283,7 @@ function Group.readHost()
     else
         host = { id = tonumber(raw.hostId), name = tostring(raw.hostName or "the host") }
     end
+    if host then Group.lastHost = { id = host.id, name = host.name, group = Group.group } end
     Group.hostSeen = { at = now, host = host, why = why }
     return host, why
 end
@@ -4299,6 +4326,7 @@ function Group.setParty(party)
                     Group.partyId, Group.partySince = party.id, os.clock()
                 end
                 Group.party = party
+                Group.partySetAt = os.clock()
                 return
             end
         end
@@ -4313,6 +4341,16 @@ function Group.attach()
     Group.conn = connect(remote.OnClientEvent, function(kind, payload)
         if kind == "party" then
             Group.setParty(payload)
+        elseif kind == "auto" then
+            -- the game says when it starts the next raid by itself (seconds)
+            local seconds = tonumber(payload)
+            if seconds then Group.autoDue = os.clock() + seconds end
+        elseif kind == "closed" then
+            -- the party is gone (the host left, or it was closed). Ignored for a moment after we set a party ourselves:
+            -- that is the late message about the party we just left
+            if os.clock() - Group.partySetAt > 1.5 then
+                Group.party, Group.partyId, Group.autoDue = nil, nil, nil
+            end
         end
     end)
 end
@@ -4344,6 +4382,20 @@ function Group.sendPick(remote)
     end
 end
 
+-- a member of the party that is not an account of this group (checked at most every 8 s), or nil
+function Group.hasStranger(party)
+    if os.clock() - Group.checkedAt < 8 then return nil end
+    Group.checkedAt = os.clock()
+    local allowed = Group.roster()
+    if not allowed then return nil end
+    for _, member in ipairs(type(party.members) == "table" and party.members or {}) do
+        if type(member) == "table" and not allowed[tonumber(member.id)] then
+            return member
+        end
+    end
+    return nil
+end
+
 -- the host: opens the party, waits until the game shows 4 members of this group, then starts
 function Group.hostStep(remote)
     local party = Group.party
@@ -4359,7 +4411,7 @@ function Group.hostStep(remote)
             return 10
         end
         Modes.useSlot(Modes.slots.raid)
-        Modes.setting("raidAuto", false) -- a group opens a new party every round
+        Modes.setting("raidAuto", true) -- on: the game keeps this party and starts the next raid itself
         local created, message = Net.invoke(remote, 8, "create", Group.diff, Group.boss)
         local opened = created and type(created.party) == "table" and created.party
         if opened and tonumber(opened.leader) == Player.UserId then
@@ -4367,6 +4419,7 @@ function Group.hostStep(remote)
             Group.waitSince, Group.fails = os.clock(), 0
             Group.announce()
             Group.sendPick(remote)
+            Modes.setting("raidAuto", true) -- the party's auto flag follows the leader's setting
             Group.last = string.format("Group %d: party open, waiting for joiners (1 of 4)", Group.group)
             return 2
         end
@@ -4375,7 +4428,36 @@ function Group.hostStep(remote)
         Raid.waitUntil = os.clock() + (Group.fails >= 2 and 60 or 10)
         return 5
     end
-    if party.state ~= "lobby" then return 3 end
+    if Group.roundEndedAt > 0 then
+        -- we stayed in the party after a raid: the game starts the next one by itself, so just wait for it
+        if os.clock() - (Group.autoDue or Group.roundEndedAt) <= Group.stayWait then
+            if os.clock() - Group.announcedAt > 30 then
+                Group.announce()
+            end
+            local stranger = Group.hasStranger(party)
+            if stranger then
+                Group.strangers = Group.strangers + 1
+                Group.last = string.format("%s is not in group %d: opening a new party", tostring(stranger.name), Group.group)
+                Raid.leave()
+                Raid.waitUntil = os.clock() + (Group.strangers >= 3 and 60 or 5)
+                return 5
+            end
+            Group.last = string.format("Group %d: raid over, the game starts the next one (%d of 4 in the party)",
+                Group.group, type(party.members) == "table" and #party.members or 0)
+            return 2
+        end
+        Group.last = "The next raid did not start by itself: going on the old way"
+        Group.roundEndedAt, Group.autoDue = 0, nil
+        Group.waitSince = os.clock()
+    end
+    if party.state ~= "lobby" then
+        if os.clock() - math.max(Raid.seenAt or 0, Group.partySince) > 240 then
+            Group.last = "The party shows a raid but nothing was heard for 4 minutes: starting over"
+            Raid.leave()
+            return 5
+        end
+        return 3
+    end
     if os.clock() - Group.announcedAt > 30 then
         Group.announce()
     end
@@ -4423,8 +4505,22 @@ end
 function Group.joinStep(remote)
     local host, why = Group.readHost()
     local party = Group.party
+    if party and not host and Group.lastHost and Group.lastHost.group == Group.group
+        and tonumber(party.leader) == Group.lastHost.id then
+        host = Group.lastHost -- the host file is old (a long raid), but this is still the party of the host we joined
+    end
     if party then
         if host and tonumber(party.leader) == host.id then
+            if Group.roundEndedAt > 0 then
+                if os.clock() - (Group.autoDue or Group.roundEndedAt) <= Group.stayWait then
+                    Group.sendPick(remote)
+                    Group.last = string.format("Group %d: raid over, waiting in %s's party for the next one (%d of 4)",
+                        Group.group, host.name, type(party.members) == "table" and #party.members or 0)
+                    return 2
+                end
+                Group.roundEndedAt, Group.autoDue = 0, nil
+                Group.partySince = os.clock()
+            end
             if party.state == "lobby" and os.clock() - Group.partySince > 420 then
                 Group.last = "Waited 7 minutes in the lobby: rejoining"
                 Raid.leave()
