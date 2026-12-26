@@ -2165,6 +2165,7 @@ local Trade = {
     stackAmount = 0,      -- eggs / items per trade, 0 = all of the stack
     includeWorn = false,  -- off: equipped gear / equipped pet / the last copy of a fighter are never offered
     keepStarPets = true,  -- starred and shiny pets are never offered
+    listCategory = "All", listRarity = "Any rarity", listOwned = false, -- the "Pick items" list choices (saved)
     selected = {},        -- ["gear:eq_sb_mantle"] = true, ["char:fox"], ["pet:pet_monkey"], ["egg:beast"]
     catalog = {}, index = {}, catalogReady = false,
     room = nil, roomId = 0, openedAt = 0, updatedAt = 0,
@@ -2179,7 +2180,7 @@ local GEAR_TIER = { 1, 1, 2, 3, 4, 5, 6, 7 }
 local PET_NAME = { "Common", "Epic", "Legendary", "Mythic", "Secret", "Divine" }
 local PET_TIER = { 1, 2, 3, 4, 6, 7 }
 local NAME_TIER = { Common = 1, Uncommon = 1, Rare = 1, Epic = 2, Legendary = 3, Mythic = 4, Limited = 5, Secret = 6, Divine = 7 }
-Trade.CATEGORIES = { "Gear", "Fighters", "Secret units", "Pets", "Eggs & items" }
+Trade.CATEGORIES = { "All", "Gear", "Fighters", "Secret units", "Pets", "Eggs & items" } -- "All" lists every group together
 
 local function lower(text)
     return string.lower(tostring(text or ""))
@@ -2282,6 +2283,7 @@ function Trade.buildCatalog()
     local list, index = {}, {}
     local function add(entry)
         if not index[entry.id] then
+            entry.hay = string.lower(entry.name .. "\n" .. tostring(entry.key)) -- what the search box looks in
             index[entry.id] = entry
             table.insert(list, entry)
         end
@@ -2373,6 +2375,46 @@ function Trade.nameOf(id)
     local entry = Trade.index[id]
     if entry then return entry.name end
     return (string.gsub(tostring(id), "^%a+:", ""))
+end
+
+-- how many of one catalog item the account holds right now (0 = none). READ ONLY.
+-- `cache` is one table per list draw: the gear bag and the pet bag are each counted ONCE for the whole list,
+-- not once per item, so the "Owned only" list stays cheap even with a big bag.
+function Trade.haveOf(entry, data, cache)
+    if type(data) ~= "table" then return 0 end
+    local kind, key = entry.kind, entry.key
+    if kind == "gear" then
+        local counts = cache.gear
+        if not counts then
+            counts = {}
+            for _, gear in pairs(type(data.gear) == "table" and data.gear or {}) do
+                local piece = type(gear) == "table" and gear.t
+                if piece then counts[piece] = (counts[piece] or 0) + 1 end
+            end
+            cache.gear = counts
+        end
+        return counts[key] or 0
+    elseif kind == "pet" then
+        local counts = cache.pet
+        if not counts then
+            counts = {}
+            for _, pet in pairs(type(data.petBag) == "table" and data.petBag or {}) do
+                local species = type(pet) == "table" and pet.k
+                if species then counts[species] = (counts[species] or 0) + 1 end
+            end
+            cache.pet = counts
+        end
+        return counts[key] or 0
+    elseif kind == "char" then
+        return tonumber(type(data.owned) == "table" and data.owned[key]) or 0
+    elseif kind == "egg" then
+        local pets = Game.Pets
+        if pets and type(pets.Eggs) == "function" then
+            local ok, have = pcall(pets.Eggs, data, key)
+            return ok and tonumber(have) or 0
+        end
+    end
+    return 0
 end
 
 ----------------------------------------------------------------------------------------------------
@@ -5003,6 +5045,9 @@ function Save.load()
         tradeAmount = type(raw.tradeAmount) == "number" and math.clamp(math.floor(raw.tradeAmount), 0, 100000) or nil,
         tradeWorn = cleanBool(raw.tradeWorn),
         tradeKeep = cleanBool(raw.tradeKeep),
+        tradeListCat = type(raw.tradeListCat) == "string" and #raw.tradeListCat <= 30 and raw.tradeListCat or nil,
+        tradeListRarity = type(raw.tradeListRarity) == "string" and #raw.tradeListRarity <= 30 and raw.tradeListRarity or nil,
+        tradeListOwned = cleanBool(raw.tradeListOwned),
         hookUrl = type(raw.hookUrl) == "string" and raw.hookUrl or nil,
         hookMinutes = type(raw.hookMinutes) == "number" and math.clamp(math.floor(raw.hookMinutes), 1, 1440) or nil,
     }
@@ -5061,6 +5106,9 @@ function Save.signature()
         string.format("%.0f", Trade.stackAmount),
         tostring(Trade.includeWorn),
         tostring(Trade.keepStarPets),
+        Trade.listCategory,
+        Trade.listRarity,
+        tostring(Trade.listOwned),
         string.format("%.0f", Hook.minutes),
         Hook.url,
     }, "|")
@@ -5130,6 +5178,9 @@ function Save.flush()
             tradeAmount = Trade.stackAmount,
             tradeWorn = Trade.includeWorn,
             tradeKeep = Trade.keepStarPets,
+            tradeListCat = Trade.listCategory,
+            tradeListRarity = Trade.listRarity,
+            tradeListOwned = Trade.listOwned,
             hookUrl = Hook.url,
             hookMinutes = Hook.minutes,
         })
@@ -5257,6 +5308,7 @@ local BAR_H = 36
 local TAB_H = 32
 local TAB_NAMES = { "Main", "Summon", "Food", "Discord", "Trade", "Modes", "Gear" }
 local BUBBLE_SIZE = 44 -- the floating circle shown while the window is minimized
+local BUBBLE_IMAGE = "rbxassetid://116635124203075" -- picture on the floating circle (auto clicker icon)
 
 local main = new("Frame", {
     Parent = gui,
@@ -5329,11 +5381,25 @@ local bubble = new("TextButton", {
     Font = Enum.Font.GothamBold,
     TextSize = 12,
     TextColor3 = C.text,
-    Text = "AFK",
+    Text = "", -- no "AFK" text any more: the auto clicker picture below is the icon
     ZIndex = 10,
 })
 new("UICorner", { Parent = bubble, CornerRadius = UDim.new(1, 0) })
 new("UIStroke", { Parent = bubble, Color = C.stroke, Thickness = 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border })
+do
+    local bubbleIcon = new("ImageLabel", { -- the auto clicker picture (taps go through to the button under it)
+        Parent = bubble,
+        Position = UDim2.fromOffset(0, 0),
+        Size = UDim2.fromScale(1, 1),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        Image = BUBBLE_IMAGE,
+        ScaleType = Enum.ScaleType.Crop,
+        Active = false,
+        ZIndex = 10,
+    })
+    new("UICorner", { Parent = bubbleIcon, CornerRadius = UDim.new(1, 0) })
+end
 local bubbleDot = new("Frame", { -- green while Anti AFK is on
     Parent = bubble,
     AnchorPoint = Vector2.new(1, 0),
@@ -5876,6 +5942,9 @@ if Saved then
     if Saved.tradeAmount then Trade.stackAmount = Saved.tradeAmount end
     if Saved.tradeWorn ~= nil then Trade.includeWorn = Saved.tradeWorn end
     if Saved.tradeKeep ~= nil then Trade.keepStarPets = Saved.tradeKeep end
+    if Saved.tradeListCat then Trade.listCategory = Saved.tradeListCat end -- checked against the real lists when the picker is built
+    if Saved.tradeListRarity then Trade.listRarity = Saved.tradeListRarity end
+    if Saved.tradeListOwned ~= nil then Trade.listOwned = Saved.tradeListOwned end
     for _, id in ipairs(Saved.tradeSel or {}) do
         Trade.selected[tostring(id)] = true
     end
@@ -6169,7 +6238,23 @@ end)
 section("Pick items")
 local TRADE_TIERS = { ["Any rarity"] = 0, ["Legendary+"] = 3, ["Mythic+"] = 4, ["Secret+"] = 6 }
 local TRADE_SHOWN = 40 -- rows shown at once: search to narrow the list
-local picker = { category = "Gear", minTier = 0, query = "", open = false, results = {}, picked = {}, ready = false, stamp = 0 }
+local picker = {
+    category = "All", minTier = 0, query = "", open = false, results = {}, picked = {}, ready = false, stamp = 0,
+    owned = false,       -- "Owned only": hide everything the account does not hold right now
+    page = 0,            -- which page of TRADE_SHOWN rows is on screen (0 = the first)
+    total = 0, drawnAt = 0,
+    matches = {}, counts = {}, -- reused by every draw (cleared, never rebuilt), so a draw makes no new tables
+}
+do -- start from the saved choices (a choice that no longer exists falls back to All / Any rarity / off)
+    local known = false
+    for _, name in ipairs(Trade.CATEGORIES) do
+        if name == Trade.listCategory then known = true end
+    end
+    if not known then Trade.listCategory = "All" end
+    if TRADE_TIERS[Trade.listRarity] == nil then Trade.listRarity = "Any rarity" end
+    Trade.listOwned = Trade.listOwned == true
+    picker.category, picker.minTier, picker.owned = Trade.listCategory, TRADE_TIERS[Trade.listRarity], Trade.listOwned
+end
 
 local function newItemRow(parent, nameShare)
     nameShare = nameShare or 0.58
@@ -6220,13 +6305,30 @@ end
 local drawResults, drawPicked
 
 local tradeCategoryGroup = chipGroup("Category", Trade.CATEGORIES, { picker.category }, 2, function(list)
-    picker.category = list[1] or "Gear"
+    picker.category = list[1] or "All"
+    Trade.listCategory = picker.category
+    picker.page = 0
     if picker.ready then pcall(drawResults) end
 end)
-local tradeTierGroup = chipGroup("Rarity", { "Any rarity", "Legendary+", "Mythic+", "Secret+" }, { "Any rarity" }, 2, function(list)
-    picker.minTier = TRADE_TIERS[list[1] or "Any rarity"] or 0
+local tradeTierGroup = chipGroup("Rarity", { "Any rarity", "Legendary+", "Mythic+", "Secret+" }, { Trade.listRarity }, 2, function(list)
+    Trade.listRarity = list[1] or "Any rarity"
+    picker.minTier = TRADE_TIERS[Trade.listRarity] or 0
+    picker.page = 0
     if picker.ready then pcall(drawResults) end
 end)
+
+-- "Owned only": the list shows just what this account holds right now (with how many)
+do
+    local ownedSwitch = switchRow("Owned only", "Hide everything you do not have")
+    if picker.owned then ownedSwitch.draw(true) end -- it was on last time
+    connect(ownedSwitch.hit.Activated, function()
+        picker.owned = not picker.owned
+        Trade.listOwned = picker.owned
+        picker.page = 0
+        ownedSwitch.draw(picker.owned)
+        if picker.ready then pcall(drawResults) end
+    end)
+end
 
 local tradeSearchRow = row(36)
 makeLabel({
@@ -6257,6 +6359,7 @@ new("UICorner", { Parent = tradeSearchBox, CornerRadius = UDim.new(0, 8) })
 new("UIPadding", { Parent = tradeSearchBox, PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) })
 connect(tradeSearchBox:GetPropertyChangedSignal("Text"), function()
     picker.query = tradeSearchBox.Text
+    picker.page = 0
     picker.stamp = picker.stamp + 1
     local stamp = picker.stamp
     task.delay(0.3, function()
@@ -6288,23 +6391,99 @@ local tradeMoreLabel = makeLabel({
     Text = "",
 })
 
+-- Previous / Next: the list shows TRADE_SHOWN rows at a time and these move through the rest, so even "All"
+-- can be browsed to the end. The same rows are reused on every page (nothing new is created per page).
+do
+    local pager = new("Frame", {
+        Parent = tradeResultsBox,
+        BackgroundTransparency = 1,
+        Size = UDim2.new(1, 0, 0, 30),
+        LayoutOrder = 1001,
+        Visible = false,
+    })
+    local function pagerButton(text, xScale, xOffset)
+        local button = new("TextButton", {
+            Parent = pager,
+            Position = UDim2.new(xScale, xOffset, 0, 0),
+            Size = UDim2.new(0.5, -3, 1, 0),
+            BackgroundColor3 = C.bar,
+            BorderSizePixel = 0,
+            AutoButtonColor = false,
+            Font = Enum.Font.GothamBold,
+            TextSize = 12,
+            TextColor3 = C.text,
+            Text = text,
+        })
+        new("UICorner", { Parent = button, CornerRadius = UDim.new(0, 8) })
+        return button
+    end
+    picker.pager = pager
+    picker.prev = pagerButton("< Previous", 0, 0)
+    picker.next = pagerButton("Next >", 0.5, 3)
+    connect(picker.prev.Activated, function()
+        if picker.page > 0 then
+            picker.page = picker.page - 1
+            pcall(drawResults)
+        end
+    end)
+    connect(picker.next.Activated, function()
+        if (picker.page + 1) * TRADE_SHOWN < picker.total then
+            picker.page = picker.page + 1
+            pcall(drawResults)
+        end
+    end)
+
+    -- "All" names the kind next to the rarity ("Legendary gear"); "Owned only" puts how many you hold in front ("x3")
+    local kindWord = { gear = "gear", char = "fighter", pet = "pet" }
+    function picker.tagOf(entry, count)
+        local tag = entry.tag
+        if picker.category == "All" and kindWord[entry.kind] then
+            tag = tag .. " " .. kindWord[entry.kind]
+        end
+        if count then
+            tag = string.format("x%d  %s", math.floor(count), tag)
+        end
+        return tag
+    end
+end
+
 function drawResults()
-    local matches = {}
     local query = string.lower(picker.query or "")
-    for _, entry in ipairs(Trade.catalog) do
-        if entry.group == picker.category and entry.tier >= picker.minTier
-            and (query == "" or string.find(string.lower(entry.name), query, 1, true) or string.find(string.lower(entry.key), query, 1, true)) then
-            table.insert(matches, entry)
+    local owned = picker.owned
+    local data = owned and Data.get() or nil
+    local cache = owned and {} or nil
+    local matches, counts = picker.matches, picker.counts
+    table.clear(matches)
+    table.clear(counts)
+    if not owned or data then -- "Owned only" with no account data yet: nothing to show (the label says so)
+        local all = picker.category == "All"
+        for _, entry in ipairs(Trade.catalog) do
+            if (all or entry.group == picker.category) and entry.tier >= picker.minTier
+                and (query == "" or string.find(entry.hay, query, 1, true)) then
+                if owned then
+                    local have = Trade.haveOf(entry, data, cache)
+                    if have > 0 then
+                        counts[entry.id] = have
+                        table.insert(matches, entry)
+                    end
+                else
+                    table.insert(matches, entry)
+                end
+            end
         end
     end
-    picker.total = #matches
-    for index = 1, math.max(#picker.results, math.min(#matches, TRADE_SHOWN)) do
-        local slot = picker.results[index]
-        local entry = matches[index]
-        if index > TRADE_SHOWN then entry = nil end
+    local total = #matches
+    local pages = math.max(1, math.ceil(total / TRADE_SHOWN))
+    if picker.page >= pages then picker.page = pages - 1 end -- the list got shorter: stay on its last page
+    local first = picker.page * TRADE_SHOWN
+    picker.total, picker.drawnAt = total, os.clock()
+
+    for slotIndex = 1, math.max(#picker.results, math.min(total - first, TRADE_SHOWN)) do
+        local slot = picker.results[slotIndex]
+        local entry = matches[first + slotIndex]
         if entry and not slot then
             slot = newItemRow(tradeResultsBox)
-            slot.button.LayoutOrder = index
+            slot.button.LayoutOrder = slotIndex
             connect(slot.button.Activated, function()
                 if slot.entry then
                     Trade.toggleItem(slot.entry.id)
@@ -6312,31 +6491,43 @@ function drawResults()
                     pcall(drawPicked)
                 end
             end)
-            picker.results[index] = slot
+            picker.results[slotIndex] = slot
         end
         if slot then
             slot.entry = entry
-            slot.button.Visible = entry ~= nil
+            local shown = entry ~= nil
+            if slot.button.Visible ~= shown then slot.button.Visible = shown end
             if entry then
                 local on = Trade.selected[entry.id] == true
-                slot.name.Text = entry.name
-                slot.tag.Text = entry.tag
-                slot.button.BackgroundColor3 = on and C.on or C.bar
-                slot.name.TextColor3 = on and C.dark or C.text
-                slot.tag.TextColor3 = on and C.dark or C.sub
+                local fill = on and C.on or C.bar
+                if slot.button.BackgroundColor3 ~= fill then slot.button.BackgroundColor3 = fill end
+                setText(slot.name, entry.name, on and C.dark or C.text)
+                setText(slot.tag, picker.tagOf(entry, counts[entry.id]), on and C.dark or C.sub)
             end
         end
     end
+
+    local text
     if not Trade.catalogReady then
-        tradeMoreLabel.Text = "Loading the game's item list..."
-    elseif #matches == 0 then
-        tradeMoreLabel.Text = "No items match"
-    elseif #matches > TRADE_SHOWN then
-        tradeMoreLabel.Text = string.format("Showing %d of %d  ·  search to narrow the list", TRADE_SHOWN, #matches)
+        text = "Loading the game's item list..."
+    elseif owned and not data then
+        text = "Your items have not loaded yet"
+    elseif total == 0 then
+        text = owned and "You own none of these" or "No items match"
+    elseif total > TRADE_SHOWN then
+        text = string.format("%d-%d of %d  ·  search to narrow the list", first + 1, math.min(first + TRADE_SHOWN, total), total)
     else
-        tradeMoreLabel.Text = string.format("%d item%s", #matches, #matches == 1 and "" or "s")
+        text = string.format("%d item%s", total, total == 1 and "" or "s")
     end
-    tradeResultsHeader.Text = picker.open and "Hide the list" or string.format("Show the list  (%d)", #matches)
+    setText(tradeMoreLabel, text)
+
+    local paged = total > TRADE_SHOWN
+    if picker.pager.Visible ~= paged then picker.pager.Visible = paged end
+    if paged then
+        picker.prev.TextColor3 = picker.page > 0 and C.text or C.sub
+        picker.next.TextColor3 = picker.page < pages - 1 and C.text or C.sub
+    end
+    setText(tradeResultsHeader, picker.open and "Hide the list" or string.format("Show the list  (%d)", total))
 end
 
 connect(tradeResultsHeader.Activated, function()
@@ -6703,6 +6894,9 @@ local function refreshTrade()
         picker.drawnCatalog = true -- the item list arrived after the window was built
         pcall(drawResults)
         pcall(drawPicked)
+    end
+    if picker.owned and os.clock() - picker.drawnAt > 5 then
+        pcall(drawResults) -- the bag changes (trades, summons) and may load late: "Owned only" stays current
     end
     local state = Trade.targetState
     if state == "ok" then
