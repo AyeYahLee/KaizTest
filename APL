@@ -1,3 +1,5 @@
+-- AntiAfk + AutoSummon | BUILD 2026-12-26a | cleanup build: 74 free local slots (UI handles moved into the Ui table)
+-- in this build: floating circle image icon | Trade "Pick items": All, Owned only, paging, saved choices | no feature removed
 --[[
     Anti AFK + Auto Summon + FPS limit (standalone, mobile friendly)
     Anti AFK and Auto Summon logic taken from Noxar (Anime Pixel Legends).
@@ -4939,7 +4941,9 @@ function Story.statusText()
     return string.format("%s  |  runs started: %d", Story.last, Story.runs)
 end
 
--- where the floating circle sits (and where the window opens): remembered when you drag it
+-- where the floating circle sits (and where the window opens): remembered when you drag it.
+-- Ui also holds the handles of the window's rows and boxes (Ui.afkSwitch, Ui.tradeNameBox ...) that the tab refreshers update:
+-- they live in this one table, not in top-level locals, because Luau allows only 200 locals in the main function.
 local Ui = { bubbleX = 10, bubbleY = 64 } -- 64: just below Roblox's own buttons in the top-left corner
 
 
@@ -5980,19 +5984,19 @@ Replay.status = makeLabel({
 })
 
 section("Protection")
-local afkSwitch = switchRow("Anti AFK", "Idle kick + AFK rejoin block")
-local fpsSwitch = switchRow(
+Ui.afkSwitch = switchRow("Anti AFK", "Idle kick + AFK rejoin block")
+Ui.fpsSwitch = switchRow(
     "Limit FPS",
     Fps.supported and string.format("Caps FPS at %d to save CPU", CONFIG.FpsCap) or "Not supported by your executor"
 )
 if not Fps.supported then
-    fpsSwitch.track.BackgroundTransparency = 0.6
-    fpsSwitch.hit.Active = false
+    Ui.fpsSwitch.track.BackgroundTransparency = 0.6
+    Ui.fpsSwitch.hit.Active = false
 end
 
 section("Rewards")
-local claimSwitch = switchRow("Auto claim rewards", "Daily, missions, milestones, offline")
-local claimStatus = makeLabel({
+Ui.claimSwitch = switchRow("Auto claim rewards", "Daily, missions, milestones, offline")
+Ui.claimStatus = makeLabel({
     Parent = row(30),
     Size = UDim2.fromScale(1, 1),
     TextSize = 11,
@@ -6003,16 +6007,16 @@ local claimStatus = makeLabel({
 })
 
 section("Status")
-local uptimeValue = statRow("Uptime")
-local nudgeValue = statRow("Nudges")
-local rejoinValue = statRow("Rejoin block")
-local saveValue = statRow("Settings")
+Ui.uptimeValue = statRow("Uptime")
+Ui.nudgeValue = statRow("Nudges")
+Ui.rejoinValue = statRow("Rejoin block")
+Ui.saveValue = statRow("Settings")
 
 -- Summon: auto summon, free daily summon, banner / mythic / tier / pull size picks
 usePage(2)
 section("Auto Summon")
-local autoSwitch = switchRow("Auto Summon", "Spends gems above Keep gems")
-local summonStatus = makeLabel({
+Ui.autoSwitch = switchRow("Auto Summon", "Spends gems above Keep gems")
+Ui.summonStatus = makeLabel({
     Parent = row(30),
     Size = UDim2.fromScale(1, 1),
     TextSize = 11,
@@ -6021,18 +6025,18 @@ local summonStatus = makeLabel({
     TextYAlignment = Enum.TextYAlignment.Top,
     Text = Summon.last,
 })
-local freeSwitch = switchRow("Free daily summon", "Claims the free 10 pull")
+Ui.freeSwitch = switchRow("Free daily summon", "Claims the free 10 pull")
 
 section("Options")
-local bannerGroup = chipGroup(
+Ui.bannerGroup = chipGroup(
     "Banner", { "Standard", "Featured (Live)" }, (Saved and Saved.banners) or { "Standard" }, 1,
     function(list)
         Settings.banners = list
     end
 )
-local gateSwitch = switchRow("Wait for chosen mythic", "Standard: only picked mythics")
+Ui.gateSwitch = switchRow("Wait for chosen mythic", "Standard: only picked mythics")
 -- the buttons are added by the "mythics" loop at the bottom, once the game data is loaded
-local mythicGroup = chipGroup("Mythics to wait for", {}, (Saved and Saved.mythics) or {}, 2, function(list)
+Ui.mythicGroup = chipGroup("Mythics to wait for", {}, (Saved and Saved.mythics) or {}, 2, function(list)
     Settings.wanted = list
 end, true)
 chipGroup("Summon tier", { "normal", "gold", "diamond" }, (Saved and Saved.tiers) or { "normal" }, 3, function(list)
@@ -6051,17 +6055,17 @@ numberRow("Keep gems", Settings.reserve, function(value)
 end)
 
 section("Status")
-local gemsValue = statRow("Gems")
-local summonedValue = statRow("Summoned")
-local featuredValue = statRow("Featured now")
-local nextValue = statRow("Featured next")
+Ui.gemsValue = statRow("Gems")
+Ui.summonedValue = statRow("Summoned")
+Ui.featuredValue = statRow("Featured now")
+Ui.nextValue = statRow("Featured next")
 
 -- Food: auto cook, auto eat
 usePage(3)
 section("Auto Food")
-local cookSwitch = switchRow("Auto cook", "Cooks the picked food")
-local eatSwitch = switchRow("Auto eat", "Keeps the picked food running")
-local foodStatus = makeLabel({
+Ui.cookSwitch = switchRow("Auto cook", "Cooks the picked food")
+Ui.eatSwitch = switchRow("Auto eat", "Keeps the picked food running")
+Ui.foodStatus = makeLabel({
     Parent = row(40),
     Size = UDim2.fromScale(1, 1),
     TextSize = 11,
@@ -6073,7 +6077,7 @@ local foodStatus = makeLabel({
 
 section("Options")
 -- the buttons are added by the "meals" loop at the bottom, once the game's kitchen module is loaded
-local foodGroup = chipGroup("Food to keep active", {}, (Saved and Saved.food) or { "taiyaki" }, 2, function(list)
+Ui.foodGroup = chipGroup("Food to keep active", {}, (Saved and Saved.food) or { "taiyaki" }, 2, function(list)
     Settings.food = list
 end)
 numberRow("Keep in bag", Settings.foodStock, function(value)
@@ -6081,34 +6085,33 @@ numberRow("Keep in bag", Settings.foodStock, function(value)
 end)
 
 section("Status")
-local foodNowValue = statRow("Food now")
-local foodBagValue = statRow("Food bag")
+Ui.foodNowValue = statRow("Food now")
+Ui.foodBagValue = statRow("Food bag")
 
 -- Discord: reports, secret gear alerts, webhook
 usePage(4)
 section("Alerts")
-local hookGemSwitch = switchRow("Gem reports", "Earnings every interval")
-local hookGearSwitch = switchRow("Secret gear alerts", "Sent the moment it drops")
+Ui.hookGemSwitch = switchRow("Gem reports", "Earnings every interval")
+Ui.hookGearSwitch = switchRow("Secret gear alerts", "Sent the moment it drops")
 
 section("Setup")
-local reportBox
-reportBox = numberRow("Report every (min)", Hook.minutes, function(value)
+Ui.reportBox = numberRow("Report every (min)", Hook.minutes, function(value)
     Hook.minutes = math.max(1, math.min(1440, value))
-    if reportBox then
-        reportBox.Text = string.format("%.0f", Hook.minutes)
+    if Ui.reportBox then
+        Ui.reportBox.Text = string.format("%.0f", Hook.minutes)
     end
 end)
 
-local urlRow = row(36)
+Ui.urlRow = row(36)
 makeLabel({
-    Parent = urlRow,
+    Parent = Ui.urlRow,
     Size = UDim2.new(0, 74, 1, 0),
     Font = Enum.Font.GothamBold,
     TextSize = 14,
     Text = "Webhook",
 })
-local urlBox = new("TextBox", {
-    Parent = urlRow,
+Ui.urlBox = new("TextBox", {
+    Parent = Ui.urlRow,
     AnchorPoint = Vector2.new(1, 0.5),
     Position = UDim2.new(1, 0, 0.5, 0),
     Size = UDim2.new(1, -80, 0, 32),
@@ -6124,34 +6127,34 @@ local urlBox = new("TextBox", {
     TextXAlignment = Enum.TextXAlignment.Left,
     Text = Hook.maskText(),
 })
-new("UICorner", { Parent = urlBox, CornerRadius = UDim.new(0, 8) })
-new("UIPadding", { Parent = urlBox, PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) })
-connect(urlBox.FocusLost, function()
-    local text = string.gsub(urlBox.Text, "^%s+", "")
+new("UICorner", { Parent = Ui.urlBox, CornerRadius = UDim.new(0, 8) })
+new("UIPadding", { Parent = Ui.urlBox, PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) })
+connect(Ui.urlBox.FocusLost, function()
+    local text = string.gsub(Ui.urlBox.Text, "^%s+", "")
     text = string.gsub(text, "%s+$", "")
     if text == "" then
-        urlBox.Text = Hook.maskText() -- nothing typed: keep what is saved
+        Ui.urlBox.Text = Hook.maskText() -- nothing typed: keep what is saved
     elseif string.lower(text) == "clear" then
         Hook.url = ""
         Hook.state, Hook.detail = "none", ""
-        urlBox.Text = ""
+        Ui.urlBox.Text = ""
     elseif Hook.valid(text) then
         Hook.url = text
         Hook.state, Hook.detail = "none", ""
-        urlBox.Text = Hook.maskText()
+        Ui.urlBox.Text = Hook.maskText()
     else
-        urlBox.Text = "Not a Discord webhook URL"
+        Ui.urlBox.Text = "Not a Discord webhook URL"
         task.delay(2, function()
-            if (select(2, pcall(function() return urlBox.Parent end)) ~= nil) and not urlBox:IsFocused() and urlBox.Text == "Not a Discord webhook URL" then
-                urlBox.Text = Hook.maskText()
+            if (select(2, pcall(function() return Ui.urlBox.Parent end)) ~= nil) and not Ui.urlBox:IsFocused() and Ui.urlBox.Text == "Not a Discord webhook URL" then
+                Ui.urlBox.Text = Hook.maskText()
             end
         end)
     end
 end)
 
-local testRow = row(36)
-local testButton = new("TextButton", {
-    Parent = testRow,
+Ui.testRow = row(36)
+Ui.testButton = new("TextButton", {
+    Parent = Ui.testRow,
     Size = UDim2.fromScale(1, 1),
     BackgroundColor3 = C.bar,
     BorderSizePixel = 0,
@@ -6161,36 +6164,36 @@ local testButton = new("TextButton", {
     TextColor3 = C.text,
     Text = "Send test message",
 })
-new("UICorner", { Parent = testButton, CornerRadius = UDim.new(0, 8) })
-connect(testButton.Activated, function()
-    testButton.Text = Hook.test() and "Test message queued" or "Set a webhook first"
+new("UICorner", { Parent = Ui.testButton, CornerRadius = UDim.new(0, 8) })
+connect(Ui.testButton.Activated, function()
+    Ui.testButton.Text = Hook.test() and "Test message queued" or "Set a webhook first"
     task.delay(2, function()
-        local okP, par = pcall(function() return testButton.Parent end)
+        local okP, par = pcall(function() return Ui.testButton.Parent end)
         if not okP or par then
-            testButton.Text = "Send test message"
+            Ui.testButton.Text = "Send test message"
         end
     end)
 end)
 
 section("Status")
-local hookValue = statRow("Discord")
+Ui.hookValue = statRow("Discord")
 
 -- Trade: auto send / accept with one player, plus the picker for what to trade
 usePage(5)
 section("Auto trade")
-local tradeSendSwitch = switchRow("Auto send", "Asks your target, offers your picks")
-local tradeAcceptSwitch = switchRow("Auto accept", "Only trades asked by your target")
+Ui.tradeSendSwitch = switchRow("Auto send", "Asks your target, offers your picks")
+Ui.tradeAcceptSwitch = switchRow("Auto accept", "Only trades asked by your target")
 
-local tradeNameRow = row(36)
+Ui.tradeNameRow = row(36)
 makeLabel({
-    Parent = tradeNameRow,
+    Parent = Ui.tradeNameRow,
     Size = UDim2.new(0, 74, 1, 0),
     Font = Enum.Font.GothamBold,
     TextSize = 14,
     Text = "Username",
 })
-local tradeNameBox = new("TextBox", {
-    Parent = tradeNameRow,
+Ui.tradeNameBox = new("TextBox", {
+    Parent = Ui.tradeNameRow,
     AnchorPoint = Vector2.new(1, 0.5),
     Position = UDim2.new(1, 0, 0.5, 0),
     Size = UDim2.new(1, -80, 0, 32),
@@ -6206,29 +6209,27 @@ local tradeNameBox = new("TextBox", {
     TextXAlignment = Enum.TextXAlignment.Left,
     Text = Trade.target,
 })
-new("UICorner", { Parent = tradeNameBox, CornerRadius = UDim.new(0, 8) })
-new("UIPadding", { Parent = tradeNameBox, PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) })
-connect(tradeNameBox.FocusLost, function()
-    Trade.setTarget(tradeNameBox.Text)
-    tradeNameBox.Text = Trade.target
+new("UICorner", { Parent = Ui.tradeNameBox, CornerRadius = UDim.new(0, 8) })
+new("UIPadding", { Parent = Ui.tradeNameBox, PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) })
+connect(Ui.tradeNameBox.FocusLost, function()
+    Trade.setTarget(Ui.tradeNameBox.Text)
+    Ui.tradeNameBox.Text = Trade.target
 end)
-local tradeTargetValue = statRow("Target")
+Ui.tradeTargetValue = statRow("Target")
 
 section("Safety")
-local tradeWornSwitch = switchRow("Include equipped", "Off: worn gear, pet, last fighter stay")
-local tradeKeepSwitch = switchRow("Keep starred pets", "Starred and shiny pets stay")
-local tradeMaxBox
-tradeMaxBox = numberRow("Max items per trade", Trade.maxPerTrade, function(value)
+Ui.tradeWornSwitch = switchRow("Include equipped", "Off: worn gear, pet, last fighter stay")
+Ui.tradeKeepSwitch = switchRow("Keep starred pets", "Starred and shiny pets stay")
+Ui.tradeMaxBox = numberRow("Max items per trade", Trade.maxPerTrade, function(value)
     Trade.maxPerTrade = math.max(1, math.min(50, value))
-    if tradeMaxBox then
-        tradeMaxBox.Text = string.format("%.0f", Trade.maxPerTrade)
+    if Ui.tradeMaxBox then
+        Ui.tradeMaxBox.Text = string.format("%.0f", Trade.maxPerTrade)
     end
 end)
-local tradeAmountBox
-tradeAmountBox = numberRow("Eggs / items (0 = all)", Trade.stackAmount, function(value)
+Ui.tradeAmountBox = numberRow("Eggs / items (0 = all)", Trade.stackAmount, function(value)
     Trade.stackAmount = math.min(value, 100000)
-    if tradeAmountBox then
-        tradeAmountBox.Text = string.format("%.0f", Trade.stackAmount)
+    if Ui.tradeAmountBox then
+        Ui.tradeAmountBox.Text = string.format("%.0f", Trade.stackAmount)
     end
 end)
 
@@ -6302,19 +6303,18 @@ local function autoRow()
     return frame
 end
 
-local drawResults, drawPicked
 
-local tradeCategoryGroup = chipGroup("Category", Trade.CATEGORIES, { picker.category }, 2, function(list)
+chipGroup("Category", Trade.CATEGORIES, { picker.category }, 2, function(list)
     picker.category = list[1] or "All"
     Trade.listCategory = picker.category
     picker.page = 0
-    if picker.ready then pcall(drawResults) end
+    if picker.ready then pcall(Ui.drawResults) end
 end)
-local tradeTierGroup = chipGroup("Rarity", { "Any rarity", "Legendary+", "Mythic+", "Secret+" }, { Trade.listRarity }, 2, function(list)
+chipGroup("Rarity", { "Any rarity", "Legendary+", "Mythic+", "Secret+" }, { Trade.listRarity }, 2, function(list)
     Trade.listRarity = list[1] or "Any rarity"
     picker.minTier = TRADE_TIERS[Trade.listRarity] or 0
     picker.page = 0
-    if picker.ready then pcall(drawResults) end
+    if picker.ready then pcall(Ui.drawResults) end
 end)
 
 -- "Owned only": the list shows just what this account holds right now (with how many)
@@ -6326,20 +6326,20 @@ do
         Trade.listOwned = picker.owned
         picker.page = 0
         ownedSwitch.draw(picker.owned)
-        if picker.ready then pcall(drawResults) end
+        if picker.ready then pcall(Ui.drawResults) end
     end)
 end
 
-local tradeSearchRow = row(36)
+Ui.tradeSearchRow = row(36)
 makeLabel({
-    Parent = tradeSearchRow,
+    Parent = Ui.tradeSearchRow,
     Size = UDim2.new(0, 74, 1, 0),
     Font = Enum.Font.GothamBold,
     TextSize = 14,
     Text = "Search",
 })
-local tradeSearchBox = new("TextBox", {
-    Parent = tradeSearchRow,
+Ui.tradeSearchBox = new("TextBox", {
+    Parent = Ui.tradeSearchRow,
     AnchorPoint = Vector2.new(1, 0.5),
     Position = UDim2.new(1, 0, 0.5, 0),
     Size = UDim2.new(1, -80, 0, 32),
@@ -6355,21 +6355,21 @@ local tradeSearchBox = new("TextBox", {
     TextXAlignment = Enum.TextXAlignment.Left,
     Text = "",
 })
-new("UICorner", { Parent = tradeSearchBox, CornerRadius = UDim.new(0, 8) })
-new("UIPadding", { Parent = tradeSearchBox, PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) })
-connect(tradeSearchBox:GetPropertyChangedSignal("Text"), function()
-    picker.query = tradeSearchBox.Text
+new("UICorner", { Parent = Ui.tradeSearchBox, CornerRadius = UDim.new(0, 8) })
+new("UIPadding", { Parent = Ui.tradeSearchBox, PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) })
+connect(Ui.tradeSearchBox:GetPropertyChangedSignal("Text"), function()
+    picker.query = Ui.tradeSearchBox.Text
     picker.page = 0
     picker.stamp = picker.stamp + 1
     local stamp = picker.stamp
     task.delay(0.3, function()
-        if stamp == picker.stamp and picker.ready then pcall(drawResults) end
+        if stamp == picker.stamp and picker.ready then pcall(Ui.drawResults) end
     end)
 end)
 
-local tradeResultsRow = row(34)
-local tradeResultsHeader = new("TextButton", {
-    Parent = tradeResultsRow,
+Ui.tradeResultsRow = row(34)
+Ui.tradeResultsHeader = new("TextButton", {
+    Parent = Ui.tradeResultsRow,
     Size = UDim2.new(1, 0, 0, 34),
     BackgroundColor3 = C.bar,
     BorderSizePixel = 0,
@@ -6379,11 +6379,11 @@ local tradeResultsHeader = new("TextButton", {
     TextColor3 = C.text,
     Text = "Show the list",
 })
-new("UICorner", { Parent = tradeResultsHeader, CornerRadius = UDim.new(0, 8) })
-local tradeResultsBox = autoRow()
-tradeResultsBox.Visible = false
-local tradeMoreLabel = makeLabel({
-    Parent = tradeResultsBox,
+new("UICorner", { Parent = Ui.tradeResultsHeader, CornerRadius = UDim.new(0, 8) })
+Ui.tradeResultsBox = autoRow()
+Ui.tradeResultsBox.Visible = false
+Ui.tradeMoreLabel = makeLabel({
+    Parent = Ui.tradeResultsBox,
     Size = UDim2.new(1, 0, 0, 16),
     LayoutOrder = 1000,
     TextSize = 11,
@@ -6395,7 +6395,7 @@ local tradeMoreLabel = makeLabel({
 -- can be browsed to the end. The same rows are reused on every page (nothing new is created per page).
 do
     local pager = new("Frame", {
-        Parent = tradeResultsBox,
+        Parent = Ui.tradeResultsBox,
         BackgroundTransparency = 1,
         Size = UDim2.new(1, 0, 0, 30),
         LayoutOrder = 1001,
@@ -6423,13 +6423,13 @@ do
     connect(picker.prev.Activated, function()
         if picker.page > 0 then
             picker.page = picker.page - 1
-            pcall(drawResults)
+            pcall(Ui.drawResults)
         end
     end)
     connect(picker.next.Activated, function()
         if (picker.page + 1) * TRADE_SHOWN < picker.total then
             picker.page = picker.page + 1
-            pcall(drawResults)
+            pcall(Ui.drawResults)
         end
     end)
 
@@ -6447,7 +6447,7 @@ do
     end
 end
 
-function drawResults()
+function Ui.drawResults()
     local query = string.lower(picker.query or "")
     local owned = picker.owned
     local data = owned and Data.get() or nil
@@ -6482,13 +6482,13 @@ function drawResults()
         local slot = picker.results[slotIndex]
         local entry = matches[first + slotIndex]
         if entry and not slot then
-            slot = newItemRow(tradeResultsBox)
+            slot = newItemRow(Ui.tradeResultsBox)
             slot.button.LayoutOrder = slotIndex
             connect(slot.button.Activated, function()
                 if slot.entry then
                     Trade.toggleItem(slot.entry.id)
-                    pcall(drawResults)
-                    pcall(drawPicked)
+                    pcall(Ui.drawResults)
+                    pcall(Ui.drawPicked)
                 end
             end)
             picker.results[slotIndex] = slot
@@ -6519,7 +6519,7 @@ function drawResults()
     else
         text = string.format("%d item%s", total, total == 1 and "" or "s")
     end
-    setText(tradeMoreLabel, text)
+    setText(Ui.tradeMoreLabel, text)
 
     local paged = total > TRADE_SHOWN
     if picker.pager.Visible ~= paged then picker.pager.Visible = paged end
@@ -6527,39 +6527,39 @@ function drawResults()
         picker.prev.TextColor3 = picker.page > 0 and C.text or C.sub
         picker.next.TextColor3 = picker.page < pages - 1 and C.text or C.sub
     end
-    setText(tradeResultsHeader, picker.open and "Hide the list" or string.format("Show the list  (%d)", total))
+    setText(Ui.tradeResultsHeader, picker.open and "Hide the list" or string.format("Show the list  (%d)", total))
 end
 
-connect(tradeResultsHeader.Activated, function()
+connect(Ui.tradeResultsHeader.Activated, function()
     picker.open = not picker.open
-    tradeResultsBox.Visible = picker.open
-    pcall(drawResults)
+    Ui.tradeResultsBox.Visible = picker.open
+    pcall(Ui.drawResults)
 end)
 
 section("Picked items")
-local tradePickedBox = autoRow()
-local tradePickedEmpty = makeLabel({
-    Parent = tradePickedBox,
+Ui.tradePickedBox = autoRow()
+Ui.tradePickedEmpty = makeLabel({
+    Parent = Ui.tradePickedBox,
     Size = UDim2.new(1, 0, 0, 18),
     TextSize = 11,
     TextColor3 = C.sub,
     Text = "Nothing picked yet. Open the list above and tap items.",
 })
 
-function drawPicked()
+function Ui.drawPicked()
     local ids = Trade.selectedList()
-    tradePickedEmpty.Visible = #ids == 0
+    Ui.tradePickedEmpty.Visible = #ids == 0
     for index = 1, math.max(#picker.picked, #ids) do
         local slot = picker.picked[index]
         local id = ids[index]
         if id and not slot then
-            slot = newItemRow(tradePickedBox, 0.38)
+            slot = newItemRow(Ui.tradePickedBox, 0.38)
             slot.button.LayoutOrder = index
             connect(slot.button.Activated, function()
                 if slot.id then
                     Trade.toggleItem(slot.id) -- tap a picked item to remove it
-                    pcall(drawPicked)
-                    pcall(drawResults)
+                    pcall(Ui.drawPicked)
+                    pcall(Ui.drawResults)
                 end
             end)
             picker.picked[index] = slot
@@ -6576,11 +6576,11 @@ function drawPicked()
 end
 
 section("Status")
-local tradePickedValue = statRow("Picked")
-local tradeStateValue = statRow("State")
-local tradePlanValue = statRow("Next offer")
-local tradeDoneValue = statRow("Trades done")
-local tradeNote = makeLabel({
+Ui.tradePickedValue = statRow("Picked")
+Ui.tradeStateValue = statRow("State")
+Ui.tradePlanValue = statRow("Next offer")
+Ui.tradeDoneValue = statRow("Trades done")
+Ui.tradeNote = makeLabel({
     Parent = row(46),
     Size = UDim2.fromScale(1, 1),
     TextSize = 11,
@@ -6590,7 +6590,7 @@ local tradeNote = makeLabel({
     Text = "",
 })
 picker.ready = true
-drawPicked()
+Ui.drawPicked()
 
 -- Modes: Boss Rush and team slots
 usePage(6)
@@ -6683,20 +6683,17 @@ Story.status = makeLabel({
 })
 
 section("Team slots (0 = leave the team alone)")
-local slotInfiniteBox
-slotInfiniteBox = numberRow("Infinite team slot", Modes.slots.infinite, function(value)
+Ui.slotInfiniteBox = numberRow("Infinite team slot", Modes.slots.infinite, function(value)
     Modes.slots.infinite = Modes.clampSlot(value)
-    slotInfiniteBox.Text = tostring(Modes.slots.infinite)
+    Ui.slotInfiniteBox.Text = tostring(Modes.slots.infinite)
 end)
-local slotRushBox
-slotRushBox = numberRow("Boss Rush team slot", Modes.slots.rush, function(value)
+Ui.slotRushBox = numberRow("Boss Rush team slot", Modes.slots.rush, function(value)
     Modes.slots.rush = Modes.clampSlot(value)
-    slotRushBox.Text = tostring(Modes.slots.rush)
+    Ui.slotRushBox.Text = tostring(Modes.slots.rush)
 end)
-local slotRaidBox
-slotRaidBox = numberRow("Raid team slot", Modes.slots.raid, function(value)
+Ui.slotRaidBox = numberRow("Raid team slot", Modes.slots.raid, function(value)
     Modes.slots.raid = Modes.clampSlot(value)
-    slotRaidBox.Text = tostring(Modes.slots.raid)
+    Ui.slotRaidBox.Text = tostring(Modes.slots.raid)
 end)
 
 -- Gear: Auto Crest and Auto Reforge
@@ -6714,10 +6711,9 @@ Crest.targetGroup.add("r3", "Any Legendary or better")
 Crest.targetGroup.add("r4", "Any Mythic or better")
 Crest.targetGroup.add("r5", "Any Secret")
 Crest.upgradeUi = switchRow("Take better crests", "Off = only swap in crests you picked")
-local crestKeepBox
-crestKeepBox = numberRow("Keep tokens", Crest.keep, function(value)
+Ui.crestKeepBox = numberRow("Keep tokens", Crest.keep, function(value)
     Crest.keep = math.clamp(math.floor(value), 0, 1000000)
-    crestKeepBox.Text = tostring(Crest.keep)
+    Ui.crestKeepBox.Text = tostring(Crest.keep)
 end)
 Crest.status = makeLabel({
     Parent = row(58),
@@ -6738,10 +6734,9 @@ end, true)
 Reforge.tierGroup = chipGroup("Target tier", { "A", "S", "X" }, { Reforge.tier }, 3, function(list)
     if list[1] then Reforge.tier = list[1] end
 end)
-local reforgeKeepBox
-reforgeKeepBox = numberRow("Keep ore", Reforge.keep, function(value)
+Ui.reforgeKeepBox = numberRow("Keep ore", Reforge.keep, function(value)
     Reforge.keep = math.clamp(math.floor(value), 0, 1000000)
-    reforgeKeepBox.Text = tostring(Reforge.keep)
+    Ui.reforgeKeepBox.Text = tostring(Reforge.keep)
 end)
 Reforge.status = makeLabel({
     Parent = row(44),
@@ -6754,14 +6749,14 @@ Reforge.status = makeLabel({
 })
 
 local function syncSwitches()
-    afkSwitch.draw(Afk.enabled)
-    fpsSwitch.draw(Fps.enabled)
-    autoSwitch.draw(Summon.auto)
-    freeSwitch.draw(Summon.free)
-    gateSwitch.draw(Settings.gate)
-    cookSwitch.draw(Food.cook)
-    eatSwitch.draw(Food.eat)
-    claimSwitch.draw(Claim.on)
+    Ui.afkSwitch.draw(Afk.enabled)
+    Ui.fpsSwitch.draw(Fps.enabled)
+    Ui.autoSwitch.draw(Summon.auto)
+    Ui.freeSwitch.draw(Summon.free)
+    Ui.gateSwitch.draw(Settings.gate)
+    Ui.cookSwitch.draw(Food.cook)
+    Ui.eatSwitch.draw(Food.eat)
+    Ui.claimSwitch.draw(Claim.on)
     Replay.ui.draw(Replay.on) -- REPLAY
     Rush.ui.draw(Rush.on)
     Resume.ui.draw(Resume.on)
@@ -6772,12 +6767,12 @@ local function syncSwitches()
     Crest.upgradeUi.draw(Crest.upgrade)
     Reforge.ui.draw(Reforge.on)
     Reforge.manualUi.draw(Reforge.manual)
-    hookGemSwitch.draw(Hook.gemsOn)
-    hookGearSwitch.draw(Hook.gearOn)
-    tradeSendSwitch.draw(Trade.send)
-    tradeAcceptSwitch.draw(Trade.accept)
-    tradeWornSwitch.draw(Trade.includeWorn)
-    tradeKeepSwitch.draw(Trade.keepStarPets)
+    Ui.hookGemSwitch.draw(Hook.gemsOn)
+    Ui.hookGearSwitch.draw(Hook.gearOn)
+    Ui.tradeSendSwitch.draw(Trade.send)
+    Ui.tradeAcceptSwitch.draw(Trade.accept)
+    Ui.tradeWornSwitch.draw(Trade.includeWorn)
+    Ui.tradeKeepSwitch.draw(Trade.keepStarPets)
     tween(dot, { BackgroundColor3 = Afk.enabled and C.on or C.off })
     bubbleDot.BackgroundColor3 = Afk.enabled and C.on or C.off
     -- the dots on the tab names: is anything switched on in that tab?
@@ -6791,50 +6786,50 @@ local function syncSwitches()
 end
 
 -- Only the open tab is updated (the others are not on screen), one small function per tab.
-local function refreshMain()
-    setText(uptimeValue, formatTime(os.clock() - App.startedAt))
-    setText(claimStatus, Claim.statusText())
+function Ui.refreshMain()
+    setText(Ui.uptimeValue, formatTime(os.clock() - App.startedAt))
+    setText(Ui.claimStatus, Claim.statusText())
     setText(Replay.status, Replay.statusText()) -- REPLAY
 
     if Afk.nudges == 0 then
-        setText(nudgeValue, "0")
+        setText(Ui.nudgeValue, "0")
     else
-        setText(nudgeValue, string.format("%d  ·  last %ds ago", Afk.nudges, math.floor(os.clock() - Afk.lastNudge)))
+        setText(Ui.nudgeValue, string.format("%d  ·  last %ds ago", Afk.nudges, math.floor(os.clock() - Afk.lastNudge)))
     end
 
     if not Afk.enabled then
-        setText(rejoinValue, "Off", C.sub)
+        setText(Ui.rejoinValue, "Off", C.sub)
     elseif Afk.scanning then
-        setText(rejoinValue, "Scanning...", C.warn)
+        setText(Ui.rejoinValue, "Scanning...", C.warn)
     elseif #Afk.patched > 0 then
-        setText(rejoinValue, string.format("Active  ·  %d hook%s", #Afk.patched, #Afk.patched == 1 and "" or "s"), C.on)
+        setText(Ui.rejoinValue, string.format("Active  ·  %d hook%s", #Afk.patched, #Afk.patched == 1 and "" or "s"), C.on)
     else
-        setText(rejoinValue, "No hook found", C.warn)
+        setText(Ui.rejoinValue, "No hook found", C.warn)
     end
 
     if CONFIG.SaveSettings == false then
-        setText(saveValue, "Off", C.sub)
+        setText(Ui.saveValue, "Off", C.sub)
     elseif not Save.supported then
-        setText(saveValue, "Executor can't save", C.warn)
+        setText(Ui.saveValue, "Executor can't save", C.warn)
     elseif Save.state == "failed" then
-        setText(saveValue, "Save failed", C.warn)
+        setText(Ui.saveValue, "Save failed", C.warn)
     elseif Save.state == "saved" then
-        setText(saveValue, "Saved", C.on)
+        setText(Ui.saveValue, "Saved", C.on)
     elseif Save.state == "loaded" then
-        setText(saveValue, "Loaded from file", C.on)
+        setText(Ui.saveValue, "Loaded from file", C.on)
     else
-        setText(saveValue, "No file yet", C.sub)
+        setText(Ui.saveValue, "No file yet", C.sub)
     end
 end
 
-local function refreshSummon()
+function Ui.refreshSummon()
     local data = Data.get()
-    setText(gemsValue, data and formatNumber(data.gems) or "-")
+    setText(Ui.gemsValue, data and formatNumber(data.gems) or "-")
 
     if Summon.calls == 0 then
-        setText(summonedValue, "0")
+        setText(Ui.summonedValue, "0")
     else
-        setText(summonedValue, string.format("%d units  ·  %d calls", Summon.pulls, Summon.calls))
+        setText(Ui.summonedValue, string.format("%d units  ·  %d calls", Summon.pulls, Summon.calls))
     end
 
     -- the featured mythic on the Standard banner (swaps every 20 minutes; the game also publishes the next one)
@@ -6843,13 +6838,13 @@ local function refreshSummon()
     if nowName and left > 0 and left <= 1500 then
         nowName = string.format("%s  ·  ~%dm %02ds", nowName, math.floor(left / 60), left % 60)
     end
-    setText(featuredValue, nowName or "-")
-    setText(nextValue, Summon.featuredName(ReplicatedStorage:GetAttribute("FeaturedNext")) or "-")
+    setText(Ui.featuredValue, nowName or "-")
+    setText(Ui.nextValue, Summon.featuredName(ReplicatedStorage:GetAttribute("FeaturedNext")) or "-")
 
-    setText(summonStatus, Summon.last)
+    setText(Ui.summonStatus, Summon.last)
 end
 
-local function refreshFood()
+function Ui.refreshFood()
     -- food: what is running, what is in the bag. Kept in its own pcall so a problem here can never stop the
     -- rest of the window from updating; the error is printed once to the console.
     local okFood, foodError = pcall(function()
@@ -6858,23 +6853,23 @@ local function refreshFood()
         if Game.Ramen and foodData then
             local active, left = Food.active(foodData)
             if active then
-                setText(foodNowValue, string.format("%s  ·  %s", tostring(active.name), Food.timeText(left)), C.on)
+                setText(Ui.foodNowValue, string.format("%s  ·  %s", tostring(active.name), Food.timeText(left)), C.on)
             else
-                setText(foodNowValue, "None", C.sub)
+                setText(Ui.foodNowValue, "None", C.sub)
             end
             if foodMeal then
                 setText(
-                    foodBagValue,
+                    Ui.foodBagValue,
                     string.format("x%d %s  ·  +%d cooked", Food.inBag(foodData, foodId), tostring(foodMeal.name), Food.cooked)
                 )
             else
-                setText(foodBagValue, "-")
+                setText(Ui.foodBagValue, "-")
             end
         else
-            setText(foodNowValue, "-", C.sub)
-            setText(foodBagValue, "-")
+            setText(Ui.foodNowValue, "-", C.sub)
+            setText(Ui.foodBagValue, "-")
         end
-        setText(foodStatus, "Cook: " .. Food.lastCook .. "\nEat: " .. Food.lastEat)
+        setText(Ui.foodStatus, "Cook: " .. Food.lastCook .. "\nEat: " .. Food.lastEat)
     end)
     if not okFood and not Food.warned then
         Food.warned = true
@@ -6882,49 +6877,49 @@ local function refreshFood()
     end
 end
 
-local function refreshDiscord()
+function Ui.refreshDiscord()
     pcall(function()
         local text, kind = Hook.statusText()
-        setText(hookValue, text, kind == "ok" and C.on or (kind == "warn" and C.warn or C.sub))
+        setText(Ui.hookValue, text, kind == "ok" and C.on or (kind == "warn" and C.warn or C.sub))
     end)
 end
 
-local function refreshTrade()
+function Ui.refreshTrade()
     if Trade.catalogReady and not picker.drawnCatalog then
         picker.drawnCatalog = true -- the item list arrived after the window was built
-        pcall(drawResults)
-        pcall(drawPicked)
+        pcall(Ui.drawResults)
+        pcall(Ui.drawPicked)
     end
     if picker.owned and os.clock() - picker.drawnAt > 5 then
-        pcall(drawResults) -- the bag changes (trades, summons) and may load late: "Owned only" stays current
+        pcall(Ui.drawResults) -- the bag changes (trades, summons) and may load late: "Owned only" stays current
     end
     local state = Trade.targetState
     if state == "ok" then
         local inServer = Players:GetPlayerByUserId(Trade.targetId) ~= nil
-        setText(tradeTargetValue, string.format("%s  ·  %s", tostring(Trade.targetName), inServer and "in this server" or "not in this server"), inServer and C.on or C.warn)
+        setText(Ui.tradeTargetValue, string.format("%s  ·  %s", tostring(Trade.targetName), inServer and "in this server" or "not in this server"), inServer and C.on or C.warn)
     elseif state == "checking" then
-        setText(tradeTargetValue, "checking...", C.sub)
+        setText(Ui.tradeTargetValue, "checking...", C.sub)
     elseif state == "not found" then
-        setText(tradeTargetValue, "username not found", C.warn)
+        setText(Ui.tradeTargetValue, "username not found", C.warn)
     elseif state == "you" then
-        setText(tradeTargetValue, "that is your own account", C.warn)
+        setText(Ui.tradeTargetValue, "that is your own account", C.warn)
     else
-        setText(tradeTargetValue, "-", C.sub)
+        setText(Ui.tradeTargetValue, "-", C.sub)
     end
-    setText(tradePickedValue, tostring(#Trade.selectedList()))
+    setText(Ui.tradePickedValue, tostring(#Trade.selectedList()))
     local room = Trade.room
     if room then
         local mine = Trade.partnerIsTarget(room)
-        setText(tradeStateValue, mine and ("Trading with " .. tostring(room.partner)) or "Another trade: ignored", mine and C.on or C.sub)
+        setText(Ui.tradeStateValue, mine and ("Trading with " .. tostring(room.partner)) or "Another trade: ignored", mine and C.on or C.sub)
     elseif Trade.send or Trade.accept then
-        setText(tradeStateValue, "Waiting", C.on)
+        setText(Ui.tradeStateValue, "Waiting", C.on)
     else
-        setText(tradeStateValue, "Off", C.sub)
+        setText(Ui.tradeStateValue, "Off", C.sub)
     end
     local data = Data.get()
-    setText(tradePlanValue, Trade.plan().text)
-    setText(tradeDoneValue, tostring(Trade.done))
-    tradeNote.Text = tostring(Trade.note) .. "\n" .. tostring(Trade.why) .. "\nLast: " .. tostring(Trade.last)
+    setText(Ui.tradePlanValue, Trade.plan().text)
+    setText(Ui.tradeDoneValue, tostring(Trade.done))
+    Ui.tradeNote.Text = tostring(Trade.note) .. "\n" .. tostring(Trade.why) .. "\nLast: " .. tostring(Trade.last)
     for _, slot in ipairs(picker.picked) do
         if slot.id and slot.button.Visible then
             slot.tag.Text = Trade.inspect(data, slot.id).text
@@ -6932,21 +6927,21 @@ local function refreshTrade()
     end
 end
 
-local function refreshModes()
+function Ui.refreshModes()
     setText(Rush.status, Rush.statusText())
     setText(Raid.status, Raid.statusText())
     setText(Story.status, Story.statusText())
     pcall(Group.syncUnits)
 end
 
-local function refreshGear()
+function Ui.refreshGear()
     pcall(Crest.syncHeroes)
     pcall(Reforge.syncGear)
     setText(Crest.status, Crest.statusText())
     setText(Reforge.status, Reforge.statusText())
 end
 
-local refreshers = { refreshMain, refreshSummon, refreshFood, refreshDiscord, refreshTrade, refreshModes, refreshGear }
+local refreshers = { Ui.refreshMain, Ui.refreshSummon, Ui.refreshFood, Ui.refreshDiscord, Ui.refreshTrade, Ui.refreshModes, Ui.refreshGear }
 
 local function refresh()
     local update = refreshers[Tabs.active]
@@ -6962,35 +6957,35 @@ end
 Tabs.select(1)
 
 -- toggles
-connect(afkSwitch.hit.Activated, function()
+connect(Ui.afkSwitch.hit.Activated, function()
     if Afk.enabled then Afk.disable() else Afk.enable() end
     syncSwitches()
     refresh()
 end)
 
-connect(fpsSwitch.hit.Activated, function()
+connect(Ui.fpsSwitch.hit.Activated, function()
     if not Fps.supported then return end
     if Fps.enabled then Fps.disable() else Fps.enable() end
     syncSwitches()
 end)
 
-connect(autoSwitch.hit.Activated, function()
+connect(Ui.autoSwitch.hit.Activated, function()
     Summon.setAuto(not Summon.auto)
     syncSwitches()
     refresh()
 end)
 
-connect(freeSwitch.hit.Activated, function()
+connect(Ui.freeSwitch.hit.Activated, function()
     Summon.setFree(not Summon.free)
     syncSwitches()
 end)
 
-connect(gateSwitch.hit.Activated, function()
+connect(Ui.gateSwitch.hit.Activated, function()
     Settings.gate = not Settings.gate
     syncSwitches()
 end)
 
-connect(claimSwitch.hit.Activated, function()
+connect(Ui.claimSwitch.hit.Activated, function()
     Claim.setOn(not Claim.on)
     syncSwitches()
     refresh()
@@ -7053,42 +7048,42 @@ connect(Reforge.manualUi.hit.Activated, function()
     syncSwitches()
 end)
 
-connect(cookSwitch.hit.Activated, function()
+connect(Ui.cookSwitch.hit.Activated, function()
     Food.setCook(not Food.cook)
     syncSwitches()
 end)
 
-connect(eatSwitch.hit.Activated, function()
+connect(Ui.eatSwitch.hit.Activated, function()
     Food.setEat(not Food.eat)
     syncSwitches()
 end)
 
-connect(hookGemSwitch.hit.Activated, function()
+connect(Ui.hookGemSwitch.hit.Activated, function()
     Hook.setGems(not Hook.gemsOn)
     syncSwitches()
 end)
 
-connect(hookGearSwitch.hit.Activated, function()
+connect(Ui.hookGearSwitch.hit.Activated, function()
     Hook.setGear(not Hook.gearOn)
     syncSwitches()
 end)
 
-connect(tradeSendSwitch.hit.Activated, function()
+connect(Ui.tradeSendSwitch.hit.Activated, function()
     Trade.setSend(not Trade.send)
     syncSwitches()
 end)
 
-connect(tradeAcceptSwitch.hit.Activated, function()
+connect(Ui.tradeAcceptSwitch.hit.Activated, function()
     Trade.setAccept(not Trade.accept)
     syncSwitches()
 end)
 
-connect(tradeWornSwitch.hit.Activated, function()
+connect(Ui.tradeWornSwitch.hit.Activated, function()
     Trade.includeWorn = not Trade.includeWorn
     syncSwitches()
 end)
 
-connect(tradeKeepSwitch.hit.Activated, function()
+connect(Ui.tradeKeepSwitch.hit.Activated, function()
     Trade.keepStarPets = not Trade.keepStarPets
     syncSwitches()
 end)
@@ -7323,7 +7318,7 @@ startLoop("banners", function(isAlive)
                         Summon.names[id] = name
                         local live = Summon.isLive(defs, entry, now)
                         local state = live and "live" or (entry.disabled and "disabled" or "not live")
-                        bannerGroup.add(id, name .. "  ·  " .. state)
+                        Ui.bannerGroup.add(id, name .. "  ·  " .. state)
                     end
                 end
             end
@@ -7339,7 +7334,7 @@ startLoop("meals", function(isAlive)
         if ramen and type(ramen.Meals) == "table" then
             for _, meal in ipairs(ramen.Meals) do
                 if type(meal) == "table" and type(meal.id) == "string" then
-                    foodGroup.add(meal.id, tostring(meal.name or meal.id))
+                    Ui.foodGroup.add(meal.id, tostring(meal.name or meal.id))
                 end
             end
         end
@@ -7363,7 +7358,7 @@ startLoop("mythics", function(isAlive)
                         elseif key == following then
                             label = "[NEXT] " .. label
                         end
-                        mythicGroup.add(key, label)
+                        Ui.mythicGroup.add(key, label)
                     end
                 end
             end
