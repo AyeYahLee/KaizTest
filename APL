@@ -3169,6 +3169,9 @@ local Group = {
     autoDue = nil,                -- when the game said it starts the next raid (os.clock time)
     stayWait = 90,                -- seconds to wait after that before going back to leaving and re-forming the party
     partySetAt = 0, checkedAt = 0, lastHost = nil,
+    partyTime = 0,                -- os.time() when this account got into the party it holds now
+    staleSince = nil,             -- since when the host's file has disagreed with the party this account holds
+    announcedSig = nil,           -- what the host's file says now (party id + members), so it is only rewritten when that changes
     file = "AntiAfkRaidRole_" .. tostring(Player.UserId) .. ".json",
     fileOk = typeof(writefile) == "function" and typeof(readfile) == "function",
     last = "",
@@ -4002,6 +4005,7 @@ function Raid.leave()
     end
     Raid.active = false
     Group.party, Group.fails = nil, 0
+    Group.partyId, Group.staleSince = nil, nil -- the next party is a new one, even if it has the same id
     Group.roundEndedAt, Group.autoDue = 0, nil
     Raid.waitUntil = os.clock() + 5
 end
@@ -4244,12 +4248,36 @@ function Group.hostFile(group)
 end
 
 -- the host says who it is, which server it is in and that it is alive (rewritten every 30 s)
+-- (it also says WHICH party it has and WHO is in it: a joiner whose own copy of the party is a leftover can see that here)
+function Group.partySig(party)
+    if type(party) ~= "table" then return nil, nil end
+    local ids = {}
+    for _, member in ipairs(type(party.members) == "table" and party.members or {}) do
+        if type(member) == "table" and tonumber(member.id) then
+            table.insert(ids, tonumber(member.id))
+        end
+    end
+    return ids, tostring(party.id) .. ":" .. table.concat(ids, ",")
+end
+
 function Group.announce()
+    local ids, sig = Group.partySig(Group.party)
     writeJson(Group.hostFile(Group.group), {
         group = Group.group, hostId = Player.UserId, hostName = Player.Name, jobId = game.JobId,
         boss = Group.boss, diff = Group.diff, at = os.time(),
+        partyId = Group.party and Group.partyId or nil, members = ids,
     })
-    Group.announcedAt = os.clock()
+    Group.announcedAt, Group.announcedSig = os.clock(), sig
+end
+
+-- the host's file follows its party: rewritten whenever the party (or who is in it) changes, not only every 30 s
+function Group.tellJoiners()
+    local party = Group.party
+    if Group.role ~= "host" or type(party) ~= "table" or tonumber(party.leader) ~= Player.UserId then return end
+    local _, sig = Group.partySig(party)
+    if sig ~= Group.announcedSig then
+        pcall(Group.announce)
+    end
 end
 
 -- takes the host file away, but only if it is this account's own
@@ -4281,7 +4309,10 @@ function Group.readHost()
     elseif tostring(raw.jobId) ~= tostring(game.JobId) then
         why = tostring(raw.hostName or "the host") .. " is in another server"
     else
-        host = { id = tonumber(raw.hostId), name = tostring(raw.hostName or "the host") }
+        host = {
+            id = tonumber(raw.hostId), name = tostring(raw.hostName or "the host"),
+            partyId = raw.partyId, members = raw.members, fileAt = tonumber(raw.at) or 0, -- what the host says about its own party
+        }
     end
     if host then Group.lastHost = { id = host.id, name = host.name, group = Group.group } end
     Group.hostSeen = { at = now, host = host, why = why }
@@ -4317,16 +4348,21 @@ function Group.roster()
     return allowed
 end
 
--- the party this account is in: the newest one the game reported that lists this account
-function Group.setParty(party)
+-- the party this account is in: the newest one the game reported that lists this account.
+-- own = true when this account just created / joined it itself. Only that (and a party with a new id) starts the short
+-- window in which a late "closed" is ignored; an ordinary update of the same party does NOT (see the "closed" handler).
+function Group.setParty(party, own)
     if type(party) == "table" and type(party.members) == "table" then
         for _, member in ipairs(party.members) do
             if type(member) == "table" and tonumber(member.id) == Player.UserId then
                 if party.id ~= Group.partyId then
                     Group.partyId, Group.partySince = party.id, os.clock()
+                    Group.partyTime, Group.staleSince = os.time(), nil
+                    own = true
                 end
                 Group.party = party
-                Group.partySetAt = os.clock()
+                if own then Group.partySetAt = os.clock() end
+                Group.tellJoiners()
                 return
             end
         end
@@ -4346,10 +4382,14 @@ function Group.attach()
             local seconds = tonumber(payload)
             if seconds then Group.autoDue = os.clock() + seconds end
         elseif kind == "closed" then
-            -- the party is gone (the host left, or it was closed). Ignored for a moment after we set a party ourselves:
-            -- that is the late message about the party we just left
+            -- the party is gone (the host left, or it was closed). Ignored for a moment after we created / joined a party
+            -- ourselves: that is the late message about the party we just left.
+            -- (The window used to be restarted by EVERY party message, so a real "closed" that came right behind another member's
+            -- join or unit pick was thrown away, and this account kept a party that no longer existed.)
             if os.clock() - Group.partySetAt > 1.5 then
+                if Group.roundEndedAt > 0 then Raid.active = false end -- between two rounds nothing is running: let the loop act now
                 Group.party, Group.partyId, Group.autoDue = nil, nil, nil
+                Group.roundEndedAt, Group.hostSeen, Group.staleSince = 0, nil, nil
             end
         end
     end)
@@ -4410,12 +4450,16 @@ function Group.hostStep(remote)
             Group.last = string.format("Group %d already has a host (%s). Only one account can host it", Group.group, tostring(current.hostName))
             return 10
         end
+        if current and tonumber(current.hostId) == Player.UserId and current.partyId ~= nil then
+            Group.announce() -- no party now: the file must stop naming the old one
+        end
         Modes.useSlot(Modes.slots.raid)
         Modes.setting("raidAuto", true) -- on: the game keeps this party and starts the next raid itself
         local created, message = Net.invoke(remote, 8, "create", Group.diff, Group.boss)
         local opened = created and type(created.party) == "table" and created.party
         if opened and tonumber(opened.leader) == Player.UserId then
-            Group.setParty(opened)
+            Group.setParty(opened, true)
+            Group.roundEndedAt, Group.autoDue = 0, nil -- a brand-new party is not waiting for a next round
             Group.waitSince, Group.fails = os.clock(), 0
             Group.announce()
             Group.sendPick(remote)
@@ -4501,6 +4545,33 @@ function Group.hostStep(remote)
     return 3
 end
 
+-- Does the host agree that this account is in its party? The host's file says which party it has and who is in it. This account's
+-- own copy of the party can be a leftover (a "closed" / "left" message that never came or was dropped), and the leader check in
+-- joinStep cannot see that: the host is the same account before and after, so a dead party still looks like "the host's party".
+-- Only a disagreement that lasts counts (the host and this account hear about changes a moment apart).
+function Group.hostDisagrees(party, host)
+    local disagree = false
+    if host.partyId ~= nil and party.id ~= nil then
+        if tostring(host.partyId) ~= tostring(party.id) then
+            disagree = true -- the host has opened another party since
+        elseif type(host.members) == "table" and (host.fileAt or 0) > Group.partyTime + 2 then
+            disagree = true -- the same party, but the host's list (written after we got in) does not have us in it
+            for _, id in ipairs(host.members) do
+                if tonumber(id) == Player.UserId then
+                    disagree = false
+                    break
+                end
+            end
+        end
+    end
+    if not disagree then
+        Group.staleSince = nil
+        return false
+    end
+    Group.staleSince = Group.staleSince or os.clock()
+    return os.clock() - Group.staleSince > 12
+end
+
 -- a joiner: finds its group's host, joins that party and sends its unit. It never creates a party
 function Group.joinStep(remote)
     local host, why = Group.readHost()
@@ -4511,6 +4582,11 @@ function Group.joinStep(remote)
     end
     if party then
         if host and tonumber(party.leader) == host.id then
+            if Group.hostDisagrees(party, host) then
+                Group.last = string.format("Group %d: the party I hold is not %s's any more: rejoining", Group.group, host.name)
+                Raid.leave()
+                return 3
+            end
             if Group.roundEndedAt > 0 then
                 if os.clock() - (Group.autoDue or Group.roundEndedAt) <= Group.stayWait then
                     Group.sendPick(remote)
@@ -4523,6 +4599,12 @@ function Group.joinStep(remote)
             end
             if party.state == "lobby" and os.clock() - Group.partySince > 420 then
                 Group.last = "Waited 7 minutes in the lobby: rejoining"
+                Raid.leave()
+                return 5
+            end
+            if party.state ~= "lobby" and os.clock() - math.max(Raid.seenAt or 0, Group.partySince) > 300 then
+                -- the same rule the host has (it uses 240 s): a raid that shows but is never heard from is a leftover
+                Group.last = "The party shows a raid but nothing was heard for 5 minutes: rejoining"
                 Raid.leave()
                 return 5
             end
@@ -4560,7 +4642,8 @@ function Group.joinStep(remote)
     Modes.useSlot(Modes.slots.raid)
     local joined, msg = Net.invoke(remote, 8, "join", found.id)
     if joined and joined.ok and type(joined.party) == "table" and tonumber(joined.party.leader) == host.id then
-        Group.setParty(joined.party)
+        Group.setParty(joined.party, true)
+        Group.roundEndedAt, Group.autoDue = 0, nil -- a party we just got into is not waiting for a next round
         Group.fails = 0
         Group.sendPick(remote)
         Group.last = string.format("Group %d: joined %s's party", Group.group, host.name)
