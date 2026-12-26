@@ -124,6 +124,8 @@ local CONFIG = {
     ClaimOffline = true,                 -- also claim the offline reward after joining (tries up to 3 times)
     ClaimGroup = true,                   -- also try the one-time group reward once per session
     ReplayAutoStart = false,             -- REPLAY: Auto Play Again on when the script starts (first run only, see SaveSettings)
+    GroupGrace = 90,                     -- GROUPS: seconds a joiner may be missing from a running raid before the host restarts it (minimum 30)
+    GroupMaxRestarts = 2,                -- GROUPS: most restarts the host does in 10 minutes
 }
 
 --========================--
@@ -3172,6 +3174,13 @@ local Group = {
     partyTime = 0,                -- os.time() when this account got into the party it holds now
     staleSince = nil,             -- since when the host's file has disagreed with the party this account holds
     announcedSig = nil,           -- what the host's file says now (party id + members), so it is only rewritten when that changes
+    crew = nil,                   -- host: the UserIds that started the raid in progress (the 4 members of the party)
+    missingSince = nil,           -- host: since when someone of the crew has been missing from the running raid
+    restarts = {},                -- host: os.clock() of its recent raid restarts (for the limit)
+    restartAt = nil,              -- host: os.time() of its last restart, written into its file. A joiner that sees it grow drops its raid
+    seenRestart = nil,            -- joiner: the newest restart time it has seen in the host's file
+    grace = math.max(30, tonumber(CONFIG.GroupGrace) or 90),
+    maxRestarts = math.max(1, math.floor(tonumber(CONFIG.GroupMaxRestarts) or 2)),
     file = "AntiAfkRaidRole_" .. tostring(Player.UserId) .. ".json",
     fileOk = typeof(writefile) == "function" and typeof(readfile) == "function",
     last = "",
@@ -4006,6 +4015,7 @@ function Raid.leave()
     Raid.active = false
     Group.party, Group.fails = nil, 0
     Group.partyId, Group.staleSince = nil, nil -- the next party is a new one, even if it has the same id
+    Group.crew, Group.missingSince = nil, nil
     Group.roundEndedAt, Group.autoDue = 0, nil
     Raid.waitUntil = os.clock() + 5
 end
@@ -4074,6 +4084,12 @@ end
 function Raid.step()
     if Group.role == "host" and Group.party and os.clock() - Group.announcedAt > 30 then
         Group.announce() -- keep the host file fresh during a raid too: the joiners read it between rounds
+    end
+    -- these two have to run while a raid is "running" too, so they sit before the early return below
+    if Group.role == "host" then
+        pcall(Group.watch)
+    elseif Group.role == "join" then
+        pcall(Group.followRestart)
     end
     if Raid.active then
         if os.clock() - Raid.seenAt < 120 then return 3 end
@@ -4265,7 +4281,7 @@ function Group.announce()
     writeJson(Group.hostFile(Group.group), {
         group = Group.group, hostId = Player.UserId, hostName = Player.Name, jobId = game.JobId,
         boss = Group.boss, diff = Group.diff, at = os.time(),
-        partyId = Group.party and Group.partyId or nil, members = ids,
+        partyId = Group.party and Group.partyId or nil, members = ids, restartAt = Group.restartAt,
     })
     Group.announcedAt, Group.announcedSig = os.clock(), sig
 end
@@ -4312,6 +4328,7 @@ function Group.readHost()
         host = {
             id = tonumber(raw.hostId), name = tostring(raw.hostName or "the host"),
             partyId = raw.partyId, members = raw.members, fileAt = tonumber(raw.at) or 0, -- what the host says about its own party
+            restartAt = tonumber(raw.restartAt) or 0,
         }
     end
     if host then Group.lastHost = { id = host.id, name = host.name, group = Group.group } end
@@ -4529,8 +4546,10 @@ function Group.hostStep(remote)
             end
         end
     end
+    local crew = Group.partySig(party)
     local started, reason = Raid.start(remote)
     if started then
+        Group.crew, Group.missingSince = crew, nil
         Group.strangers, Group.fails = 0, 0
         Raid.active, Raid.seenAt = true, os.clock()
         Raid.runs = Raid.runs + 1
@@ -4543,6 +4562,82 @@ function Group.hostStep(remote)
         Raid.leave() -- start over with a fresh party
     end
     return 3
+end
+
+-- HOST: while a raid is running, are the joiners that started it still here? "Here" = still in this server AND still in the game's
+-- party list. If someone stays missing for the grace period the host restarts the raid (leave, then a fresh party) instead of
+-- carrying on alone: the joiners that are still around follow it, and one that comes back later finds an open lobby.
+-- Not checked in the lobby (hostStep waits for 4 there) and not on the result screen (roundEndedAt > 0): the clock starts fresh with every round.
+function Group.watch()
+    local party = Group.party
+    if type(party) ~= "table" or tonumber(party.leader) ~= Player.UserId or party.state == "lobby"
+        or not Raid.active or Group.roundEndedAt > 0 then
+        Group.missingSince = nil
+        return
+    end
+    local inParty, count = {}, 0
+    for _, member in ipairs(type(party.members) == "table" and party.members or {}) do
+        if type(member) == "table" then
+            inParty[tonumber(member.id)] = true
+            count = count + 1
+        end
+    end
+    if not Group.crew and count == 4 then
+        Group.crew = Group.partySig(party) -- the script was loaded in the middle of a raid: take the party as it is
+    end
+    local missing = 0
+    if Group.crew then
+        for _, id in ipairs(Group.crew) do
+            if id ~= Player.UserId and not (inParty[id] and Players:GetPlayerByUserId(id)) then
+                missing = missing + 1
+            end
+        end
+    else
+        missing = math.max(0, 4 - count) -- who started it is not known: the party list is all there is
+    end
+    if missing == 0 then
+        if Group.missingSince then
+            Group.last = "Group " .. Group.group .. ": everyone is back in the raid"
+        end
+        Group.missingSince = nil
+        return
+    end
+    local now = os.clock()
+    Group.missingSince = Group.missingSince or now
+    local left = Group.grace - (now - Group.missingSince)
+    if left > 0 then
+        Group.last = string.format("Group %d: %d joiner%s missing from the raid, restarting it in %d s if %s not back",
+            Group.group, missing, missing == 1 and "" or "s", math.ceil(left), missing == 1 and "it is" or "they are")
+        return
+    end
+    local recent = {}
+    for _, at in ipairs(Group.restarts) do
+        if now - at < 600 then table.insert(recent, at) end
+    end
+    Group.restarts = recent
+    if #recent >= Group.maxRestarts then
+        Group.last = string.format("Group %d: joiner missing, but %d restarts in 10 minutes is the limit: carrying on", Group.group, Group.maxRestarts)
+        return
+    end
+    table.insert(Group.restarts, now)
+    Group.restartAt = math.max(os.time(), (Group.restartAt or 0) + 1)
+    Group.last = string.format("Group %d: %d joiner%s missing for %d s: restarting the raid", Group.group, missing, missing == 1 and "" or "s", Group.grace)
+    Raid.leave()
+    Group.announce() -- the new restart time reaches the joiners through the file, whatever the game does or does not tell them
+end
+
+-- JOINER: the host restarted the raid. Its file carries the time of its last restart; a joiner that sees a newer one drops its raid
+-- and its party at once (even if its own "a raid is running" flag is still up) and goes looking for the new party.
+function Group.followRestart()
+    local host = Group.readHost()
+    if not host then return end
+    local at = host.restartAt or 0
+    local seen = Group.seenRestart
+    Group.seenRestart = at
+    if seen == nil or at <= seen then return end -- first look, or the host's script was reloaded: just remember
+    Group.last = string.format("Group %d: %s restarted the raid: rejoining", Group.group, host.name)
+    Raid.active = false
+    Raid.leave()
 end
 
 -- Does the host agree that this account is in its party? The host's file says which party it has and who is in it. This account's
