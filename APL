@@ -4620,7 +4620,10 @@ end
 -- Not checked in a fresh lobby (hostStep waits for 4 there): nobody has started a raid yet, so there is no crew.
 function Group.watch()
     local party = Group.party
-    if type(party) ~= "table" or tonumber(party.leader) ~= Player.UserId or not (Group.crew or Raid.active) then
+    -- armed while a raid runs, while a crew is known, or between two rounds (Raid.finish sets roundEndedAt): that last one is
+    -- the "staying in the party for the next one" state, where a joiner that is gone used to go unnoticed
+    if type(party) ~= "table" or tonumber(party.leader) ~= Player.UserId
+        or not (Group.crew or Raid.active or Group.roundEndedAt > 0) then
         Group.missingSince, Group.watchNote = nil, nil
         return
     end
@@ -4632,19 +4635,35 @@ function Group.watch()
         end
     end
     local crew = Group.crew
-    if not crew and Raid.active and party.state ~= "lobby" and count == 4 then
+    if not crew and count == 4 and (Raid.active or Group.roundEndedAt > 0) and (party.state ~= "lobby" or Group.roundEndedAt > 0) then
         crew = Group.partySig(party) -- the script was loaded in the middle of a raid: take the party as it is
         Group.crew = crew
     end
     if not crew then
-        Group.missingSince, Group.watchNote = nil, nil -- who started it is not known: nothing to compare with
-        return
+        -- loaded in the middle of a raid with someone already gone (so there are not 4 to copy): the group's own accounts
+        -- (their role files) say who belongs here
+        local allowed = Group.roster()
+        if allowed then
+            crew = {}
+            for id in pairs(allowed) do table.insert(crew, id) end
+            table.sort(crew)
+            Group.crew = crew
+        end
     end
     local missing = 0
-    for _, id in ipairs(crew) do
-        if id ~= Player.UserId and not (inParty[id] and Players:GetPlayerByUserId(id)) then
-            missing = missing + 1
+    if crew then
+        for _, id in ipairs(crew) do
+            if id ~= Player.UserId and not (inParty[id] and Players:GetPlayerByUserId(id)) then
+                missing = missing + 1
+            end
         end
+    else
+        -- no roster either (this executor cannot list files): a group raid is always 4, so count what is short
+        local present = 0
+        for id in pairs(inParty) do
+            if id == Player.UserId or Players:GetPlayerByUserId(id) then present = present + 1 end
+        end
+        missing = math.max(0, 4 - present)
     end
     if missing == 0 then
         if Group.missingSince then
