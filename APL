@@ -1,5 +1,5 @@
--- AntiAfk + AutoSummon | BUILD 2026-12-26d | group host fix 3: the 90 s timer now says on screen what it is doing
--- in this build: the host's status line always ends with the timer state (counting / all here / idle + why / error) | window title shows the build | 26c fix kept
+-- AntiAfk + AutoSummon | BUILD 2026-12-26e | group host fix 4: the 90 s timer no longer runs in a fresh lobby
+-- in this build: leaving by hand (the party is gone, or a new party is still in its lobby) forgets the old crew and stops the timer | 26d on-screen timer state kept
 --[[
     Anti AFK + Auto Summon + FPS limit (standalone, mobile friendly)
     Anti AFK and Auto Summon logic taken from Noxar (Anime Pixel Legends).
@@ -4624,15 +4624,21 @@ function Group.watch()
     -- armed while a raid runs, while a crew is known, while the party is in a fight, or between two rounds (Raid.finish sets
     -- roundEndedAt): that last one is the "staying in the party for the next one" state. Every idle case says why in the status line.
     if type(party) ~= "table" then
-        Group.missingSince, Group.watchNote = nil, "timer idle: no party info"
+        Group.crew, Group.missingSince, Group.watchNote = nil, nil, "timer idle: no party info" -- no party: the old crew is gone too
         return
     end
     if tonumber(party.leader) ~= Player.UserId then
         Group.missingSince, Group.watchNote = nil, "timer idle: not the party leader"
         return
     end
+    if party.state == "lobby" and not Raid.active and Group.roundEndedAt <= 0 then
+        -- a lobby that no raid has been started in (the host left by hand and opened a new party, or is still waiting for 4):
+        -- hostStep waits for the joiners there, so there is nothing to watch, and the crew of the party left behind is forgotten
+        Group.crew, Group.missingSince, Group.watchNote = nil, nil, "timer idle: lobby, no raid yet"
+        return
+    end
     if not (Group.crew or Raid.active or Group.roundEndedAt > 0 or party.state == "fight") then
-        Group.missingSince, Group.watchNote = nil, "timer idle: lobby, no raid yet"
+        Group.missingSince, Group.watchNote = nil, "timer idle: no raid running"
         return
     end
     local inParty, count = {}, 0
@@ -5367,7 +5373,7 @@ makeLabel({
     Size = UDim2.new(1, -110, 1, 0),
     Font = Enum.Font.GothamBold,
     TextSize = 13,
-    Text = "Anti AFK + Summon  26d",
+    Text = "Anti AFK + Summon  26e",
     ZIndex = 2,
 })
 
