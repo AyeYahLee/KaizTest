@@ -1,5 +1,5 @@
--- AntiAfk + AutoSummon | BUILD 2026-12-26a | cleanup build: 74 free local slots (UI handles moved into the Ui table)
--- in this build: floating circle image icon | Trade "Pick items": All, Owned only, paging, saved choices | no feature removed
+-- AntiAfk + AutoSummon | BUILD 2026-12-26c | group host fix 2: the 90 s missing-joiner restart now also works after a reload
+-- in this build: host timer arms between rounds and after a mid-raid reload | with no saved crew it counts what is short of 4 | 26a cleanup (74 free local slots, circle icon, Trade "Pick items") kept
 --[[
     Anti AFK + Auto Summon + FPS limit (standalone, mobile friendly)
     Anti AFK and Auto Summon logic taken from Noxar (Anime Pixel Legends).
@@ -4639,17 +4639,6 @@ function Group.watch()
         crew = Group.partySig(party) -- the script was loaded in the middle of a raid: take the party as it is
         Group.crew = crew
     end
-    if not crew then
-        -- loaded in the middle of a raid with someone already gone (so there are not 4 to copy): the group's own accounts
-        -- (their role files) say who belongs here
-        local allowed = Group.roster()
-        if allowed then
-            crew = {}
-            for id in pairs(allowed) do table.insert(crew, id) end
-            table.sort(crew)
-            Group.crew = crew
-        end
-    end
     local missing = 0
     if crew then
         for _, id in ipairs(crew) do
@@ -4658,7 +4647,8 @@ function Group.watch()
             end
         end
     else
-        -- no roster either (this executor cannot list files): a group raid is always 4, so count what is short
+        -- no saved crew (the script was loaded mid-raid with someone already gone, or the host runs alone): a group raid is
+        -- always 4, so whatever is short of 4 counts as missing. A stranger in the party is handled by hostStep, not here.
         local present = 0
         for id in pairs(inParty) do
             if id == Player.UserId or Players:GetPlayerByUserId(id) then present = present + 1 end
