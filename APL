@@ -1,5 +1,5 @@
--- AntiAfk + AutoSummon | BUILD 2026-12-26c | group host fix 2: the 90 s missing-joiner restart now also works after a reload
--- in this build: host timer arms between rounds and after a mid-raid reload | with no saved crew it counts what is short of 4 | 26a cleanup (74 free local slots, circle icon, Trade "Pick items") kept
+-- AntiAfk + AutoSummon | BUILD 2026-12-26d | group host fix 3: the 90 s timer now says on screen what it is doing
+-- in this build: the host's status line always ends with the timer state (counting / all here / idle + why / error) | window title shows the build | 26c fix kept
 --[[
     Anti AFK + Auto Summon + FPS limit (standalone, mobile friendly)
     Anti AFK and Auto Summon logic taken from Noxar (Anime Pixel Legends).
@@ -4132,7 +4132,8 @@ function Raid.step()
     end
     -- these two have to run while a raid is "running" too, so they sit before the early return below
     if Group.role == "host" then
-        pcall(Group.watch)
+        local okWatch, errWatch = pcall(Group.watch)
+        if not okWatch then Group.watchNote = "timer error: " .. tostring(errWatch) end
     elseif Group.role == "join" then
         pcall(Group.followRestart)
     end
@@ -4620,11 +4621,18 @@ end
 -- Not checked in a fresh lobby (hostStep waits for 4 there): nobody has started a raid yet, so there is no crew.
 function Group.watch()
     local party = Group.party
-    -- armed while a raid runs, while a crew is known, or between two rounds (Raid.finish sets roundEndedAt): that last one is
-    -- the "staying in the party for the next one" state, where a joiner that is gone used to go unnoticed
-    if type(party) ~= "table" or tonumber(party.leader) ~= Player.UserId
-        or not (Group.crew or Raid.active or Group.roundEndedAt > 0) then
-        Group.missingSince, Group.watchNote = nil, nil
+    -- armed while a raid runs, while a crew is known, while the party is in a fight, or between two rounds (Raid.finish sets
+    -- roundEndedAt): that last one is the "staying in the party for the next one" state. Every idle case says why in the status line.
+    if type(party) ~= "table" then
+        Group.missingSince, Group.watchNote = nil, "timer idle: no party info"
+        return
+    end
+    if tonumber(party.leader) ~= Player.UserId then
+        Group.missingSince, Group.watchNote = nil, "timer idle: not the party leader"
+        return
+    end
+    if not (Group.crew or Raid.active or Group.roundEndedAt > 0 or party.state == "fight") then
+        Group.missingSince, Group.watchNote = nil, "timer idle: lobby, no raid yet"
         return
     end
     local inParty, count = {}, 0
@@ -4659,7 +4667,7 @@ function Group.watch()
         if Group.missingSince then
             Group.last = "Group " .. Group.group .. ": everyone is back in the raid"
         end
-        Group.missingSince, Group.watchNote = nil, nil
+        Group.missingSince, Group.watchNote = nil, "timer: all 4 here"
         return
     end
     local now = os.clock()
@@ -5359,7 +5367,7 @@ makeLabel({
     Size = UDim2.new(1, -110, 1, 0),
     Font = Enum.Font.GothamBold,
     TextSize = 13,
-    Text = "Anti AFK + Summon",
+    Text = "Anti AFK + Summon  26d",
     ZIndex = 2,
 })
 
