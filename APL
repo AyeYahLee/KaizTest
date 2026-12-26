@@ -3175,7 +3175,8 @@ local Group = {
     staleSince = nil,             -- since when the host's file has disagreed with the party this account holds
     announcedSig = nil,           -- what the host's file says now (party id + members), so it is only rewritten when that changes
     crew = nil,                   -- host: the UserIds that started the raid in progress (the 4 members of the party)
-    missingSince = nil,           -- host: since when someone of the crew has been missing from the running raid
+    missingSince = nil,           -- host: since when someone of the crew has been missing from the raids (kept across rounds)
+    watchNote = nil,              -- host: the countdown text shown after the status line
     restarts = {},                -- host: os.clock() of its recent raid restarts (for the limit)
     restartAt = nil,              -- host: os.time() of its last restart, written into its file. A joiner that sees it grow drops its raid
     seenRestart = nil,            -- joiner: the newest restart time it has seen in the host's file
@@ -4015,7 +4016,7 @@ function Raid.leave()
     Raid.active = false
     Group.party, Group.fails = nil, 0
     Group.partyId, Group.staleSince = nil, nil -- the next party is a new one, even if it has the same id
-    Group.crew, Group.missingSince = nil, nil
+    Group.crew, Group.missingSince, Group.watchNote = nil, nil, nil
     Group.roundEndedAt, Group.autoDue = 0, nil
     Raid.waitUntil = os.clock() + 5
 end
@@ -4183,6 +4184,9 @@ end
 
 function Raid.statusText()
     local text = (Group.role ~= "solo" and Group.last ~= "") and Group.last or Raid.last
+    if Group.role == "host" and Group.watchNote then
+        text = text .. "  |  " .. Group.watchNote -- the missing-joiner countdown stays visible between rounds too
+    end
     return string.format("%s  |  raids started: %d", text, Raid.runs)
 end
 
@@ -4564,15 +4568,16 @@ function Group.hostStep(remote)
     return 3
 end
 
--- HOST: while a raid is running, are the joiners that started it still here? "Here" = still in this server AND still in the game's
--- party list. If someone stays missing for the grace period the host restarts the raid (leave, then a fresh party) instead of
--- carrying on alone: the joiners that are still around follow it, and one that comes back later finds an open lobby.
--- Not checked in the lobby (hostStep waits for 4 there) and not on the result screen (roundEndedAt > 0): the clock starts fresh with every round.
+-- HOST: while this party is on a run of raids, are the joiners that started it still here? "Here" = still in this server AND
+-- still in the game's party list. If someone stays missing for the grace period the host restarts the raids (leave, then a fresh
+-- party) instead of carrying on alone: the joiners that are still around follow it, and one that comes back later finds an open lobby.
+-- The clock keeps running through the result screens and the next rounds (raids can be over in 15 s, far less than the grace):
+-- it only goes back to zero when everyone is back, or when the host leaves the party (a restart).
+-- Not checked in a fresh lobby (hostStep waits for 4 there): nobody has started a raid yet, so there is no crew.
 function Group.watch()
     local party = Group.party
-    if type(party) ~= "table" or tonumber(party.leader) ~= Player.UserId or party.state == "lobby"
-        or not Raid.active or Group.roundEndedAt > 0 then
-        Group.missingSince = nil
+    if type(party) ~= "table" or tonumber(party.leader) ~= Player.UserId or not (Group.crew or Raid.active) then
+        Group.missingSince, Group.watchNote = nil, nil
         return
     end
     local inParty, count = {}, 0
@@ -4582,32 +4587,34 @@ function Group.watch()
             count = count + 1
         end
     end
-    if not Group.crew and count == 4 then
-        Group.crew = Group.partySig(party) -- the script was loaded in the middle of a raid: take the party as it is
+    local crew = Group.crew
+    if not crew and Raid.active and party.state ~= "lobby" and count == 4 then
+        crew = Group.partySig(party) -- the script was loaded in the middle of a raid: take the party as it is
+        Group.crew = crew
+    end
+    if not crew then
+        Group.missingSince, Group.watchNote = nil, nil -- who started it is not known: nothing to compare with
+        return
     end
     local missing = 0
-    if Group.crew then
-        for _, id in ipairs(Group.crew) do
-            if id ~= Player.UserId and not (inParty[id] and Players:GetPlayerByUserId(id)) then
-                missing = missing + 1
-            end
+    for _, id in ipairs(crew) do
+        if id ~= Player.UserId and not (inParty[id] and Players:GetPlayerByUserId(id)) then
+            missing = missing + 1
         end
-    else
-        missing = math.max(0, 4 - count) -- who started it is not known: the party list is all there is
     end
     if missing == 0 then
         if Group.missingSince then
             Group.last = "Group " .. Group.group .. ": everyone is back in the raid"
         end
-        Group.missingSince = nil
+        Group.missingSince, Group.watchNote = nil, nil
         return
     end
     local now = os.clock()
     Group.missingSince = Group.missingSince or now
+    local plural = missing == 1 and "" or "s"
     local left = Group.grace - (now - Group.missingSince)
     if left > 0 then
-        Group.last = string.format("Group %d: %d joiner%s missing from the raid, restarting it in %d s if %s not back",
-            Group.group, missing, missing == 1 and "" or "s", math.ceil(left), missing == 1 and "it is" or "they are")
+        Group.watchNote = string.format("%d joiner%s missing: restart in %d s", missing, plural, math.ceil(left))
         return
     end
     local recent = {}
@@ -4616,12 +4623,12 @@ function Group.watch()
     end
     Group.restarts = recent
     if #recent >= Group.maxRestarts then
-        Group.last = string.format("Group %d: joiner missing, but %d restarts in 10 minutes is the limit: carrying on", Group.group, Group.maxRestarts)
+        Group.watchNote = string.format("%d joiner%s missing, restart limit (%d per 10 min) reached", missing, plural, Group.maxRestarts)
         return
     end
     table.insert(Group.restarts, now)
     Group.restartAt = math.max(os.time(), (Group.restartAt or 0) + 1)
-    Group.last = string.format("Group %d: %d joiner%s missing for %d s: restarting the raid", Group.group, missing, missing == 1 and "" or "s", Group.grace)
+    Group.last = string.format("Group %d: %d joiner%s missing for %d s: restarting the raids", Group.group, missing, plural, Group.grace)
     Raid.leave()
     Group.announce() -- the new restart time reaches the joiners through the file, whatever the game does or does not tell them
 end
