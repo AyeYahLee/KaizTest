@@ -1,5 +1,5 @@
--- AntiAfk + AutoSummon | BUILD 2026-12-26g | group host: min players (2, 3 or 4) | Twin Abyss removed
--- in this build: the 90 s timer only counts when the crew that is still here is LESS than the host's min players (4 started, 3 left, min 3: no restart) | 26f kept
+-- AntiAfk + AutoSummon | BUILD 2026-12-26j | cleanup of 26f-26i: group host min players (2, 3 or 4) | one boss / one difficulty for Auto Raid
+-- in this build: nothing new to see, only tidying: the name filter for Twin Abyss is gone (a boss the game takes out is dropped by its own list), stale comments, one missed reset
 --[[
     Anti AFK + Auto Summon + FPS limit (standalone, mobile friendly)
     Anti AFK and Auto Summon logic taken from Noxar (Anime Pixel Legends).
@@ -4018,26 +4018,21 @@ function Raid.bossName(raid, id)
     return prettyName((tostring(id):gsub("_", " ")))
 end
 
--- bosses that are not in the game any more (the game's own list still names them): never listed, never picked
-function Raid.removedBoss(id, name)
-    local text = string.lower(tostring(id) .. " " .. tostring(name))
-    return text:find("twin", 1, true) ~= nil and text:find("abyss", 1, true) ~= nil -- Twin Abyss
-end
-
--- takes a removed boss out of the saved picks (this account's Auto Raid list and the group host's boss)
-function Raid.dropBoss(id)
+-- the saved picks that the game does not list any more (a boss that was taken out of the game, like rb_twin): they have no button,
+-- so they could never be unpicked and they kept counting as "+1". Dropped from this account's Auto Raid list and from the group host's boss.
+function Raid.dropGone(listed, fallback)
     local kept = {}
     for _, pick in ipairs(Raid.bosses) do
-        if pick ~= id then table.insert(kept, pick) end
+        if listed[pick] then table.insert(kept, pick) end
     end
     if #kept ~= #Raid.bosses then
-        if #kept == 0 then kept = { "raid_gun" } end
+        if #kept == 0 then kept = { fallback } end
         Raid.bosses = kept
         if Raid.bossGroup then Raid.bossGroup.set(kept) end
     end
-    if Group.boss == id then
-        Group.boss = "raid_gun"
-        if Group.bossGroup then Group.bossGroup.set({ "raid_gun" }) end
+    if not listed[Group.boss] then
+        Group.boss = fallback
+        if Group.bossGroup then Group.bossGroup.set({ fallback }) end
         pcall(Group.save)
     end
 end
@@ -4049,17 +4044,17 @@ function Raid.populate()
         local ready, raid = Modes.module("Raid", "Shared.Raid")
         if ready then
             if raid and type(raid.List) == "table" then
+                local listed, first = {}, nil
                 for _, id in ipairs(raid.List) do
                     if type(id) == "string" then
                         local name = Raid.bossName(raid, id)
-                        if Raid.removedBoss(id, name) then
-                            Raid.dropBoss(id)
-                        else
-                            if Raid.bossGroup then Raid.bossGroup.add(id, name) end
-                            if Group.bossGroup then Group.bossGroup.add(id, name) end
-                        end
+                        listed[id] = true
+                        first = first or id
+                        if Raid.bossGroup then Raid.bossGroup.add(id, name) end
+                        if Group.bossGroup then Group.bossGroup.add(id, name) end
                     end
                 end
+                if first then Raid.dropGone(listed, listed["raid_gun"] and "raid_gun" or first) end
             end
             return
         end
@@ -4092,6 +4087,7 @@ function Raid.leave()
     Group.party, Group.fails = nil, 0
     Group.partyId, Group.staleSince = nil, nil -- the next party is a new one, even if it has the same id
     Group.crew, Group.missingSince, Group.watchNote = nil, nil, nil
+    Group.sizeCount, Group.sizeAt = nil, nil
     Group.roundEndedAt, Group.autoDue = 0, nil
     Raid.waitUntil = os.clock() + 5
 end
@@ -4662,7 +4658,7 @@ end
 -- party) instead of carrying on alone: the joiners that are still around follow it, and one that comes back later finds an open lobby.
 -- The clock keeps running through the result screens and the next rounds (raids can be over in 15 s, far less than the grace):
 -- it only goes back to zero when everyone is back, or when the host leaves the party (a restart).
--- Not checked in a fresh lobby (hostStep waits for 4 there): nobody has started a raid yet, so there is no crew.
+-- Not checked in a fresh lobby (hostStep waits for the joiners there): nobody has started a raid yet, so there is no crew.
 function Group.watch()
     local party = Group.party
     -- armed while a raid runs, while a crew is known, while the party is in a fight, or between two rounds (Raid.finish sets
@@ -4676,7 +4672,7 @@ function Group.watch()
         return
     end
     if party.state == "lobby" and not Raid.active and Group.roundEndedAt <= 0 then
-        -- a lobby that no raid has been started in (the host left by hand and opened a new party, or is still waiting for 4):
+        -- a lobby that no raid has been started in (the host left by hand and opened a new party, or is still waiting for joiners):
         -- hostStep waits for the joiners there, so there is nothing to watch, and the crew of the party left behind is forgotten
         Group.crew, Group.missingSince, Group.watchNote = nil, nil, "timer idle: lobby, no raid yet"
         return
@@ -4721,8 +4717,12 @@ function Group.watch()
         if Group.missingSince then
             Group.last = "Group " .. Group.group .. ": everyone is back in the raid"
         end
-        Group.missingSince, Group.watchNote = nil, (here and here < #crew) and string.format("timer: %d here, needs %d", here, math.min(#crew, Group.size))
-            or string.format("timer: all %d here", crew and #crew or Group.size)
+        Group.missingSince = nil
+        if here and here < #crew then
+            Group.watchNote = string.format("timer: %d here, needs %d", here, math.min(#crew, Group.size))
+        else
+            Group.watchNote = string.format("timer: all %d here", crew and #crew or Group.size)
+        end
         return
     end
     local now = os.clock()
@@ -5422,7 +5422,7 @@ makeLabel({
     Size = UDim2.new(1, -110, 1, 0),
     Font = Enum.Font.GothamBold,
     TextSize = 13,
-    Text = "Anti AFK + Summon  26g",
+    Text = "Anti AFK + Summon  26j",
     ZIndex = 2,
 })
 
@@ -6686,10 +6686,10 @@ section("Raid")
 Raid.ui = switchRow("Auto Raid", "Starts raids and keeps them going")
 Raid.bossGroup = chipGroup("Raid boss", { "raid_gun" }, Raid.bosses, 1, function(list)
     Raid.bosses = list
-end, true)
+end)
 Raid.diffGroup = chipGroup("Difficulty", {}, Raid.diffs, 3, function(list)
     Raid.diffs = list
-end, true)
+end)
 Raid.diffGroup.add("d1", "Normal")
 Raid.diffGroup.add("d2", "Nightmare")
 Raid.diffGroup.add("d3", "Abyss")
