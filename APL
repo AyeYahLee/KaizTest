@@ -1,5 +1,9 @@
--- AntiAfk + AutoSummon | BUILD 2026-12-26j | cleanup of 26f-26i: group host min players (2, 3 or 4) | one boss / one difficulty for Auto Raid
--- in this build: nothing new to see, only tidying: the name filter for Twin Abyss is gone (a boss the game takes out is dropped by its own list), stale comments, one missed reset
+-- AntiAfk + AutoSummon | BUILD 2026-12-27f | Auto Elemental Rush (one boss, own team slot) + Infinite slot kept | its settings are saved per account
+-- in this build: Modes tab > Elemental Rush (fights the ONE picked boss, uses TRY AGAIN by itself, spends keys only if you let it).
+-- Modes tab > Team slots: one dropdown per mode (Current, Slot 1-5), shared by every account exactly as the old number boxes were.
+-- The Infinite Waves slot is also kept while you sit in Infinite (see "Infinite Waves team slot, kept"); Current = never touched.
+-- Only the Elemental Rush switch, boss and Elemental Team Slot are per account (AntiAfkElemRush_<UserId>.json). Every other
+-- setting is saved exactly as before, in the one shared file.
 --[[
     Anti AFK + Auto Summon + FPS limit (standalone, mobile friendly)
     Anti AFK and Auto Summon logic taken from Noxar (Anime Pixel Legends).
@@ -59,10 +63,23 @@
         The webhook URL is only accepted if it is a real Discord webhook address, it is never printed, and it is
         saved in the settings file in your workspace folder.
 
+    ELEMENTAL RUSH (Modes tab; marked ELEM in the code)
+      - fights the ONE picked boss (Remotes.Elem "start"), and when a run ends it presses TRY AGAIN by itself (the same "start" call)
+      - the boss's free wins go first (3 per boss per day). After that a win costs 1 Elemental Key: "Use Elemental Keys"
+        and "Keep keys" decide if and how many. A loss never costs a key
+      - Elemental Team Slot (this account only): Slot 1-5 is handed to the game as the boss's team slot and equipped before the run;
+        Off = the team is never touched (then the boss's own slot from the game's Elemental Rush window is used)
+      - only starts the boss when the game says the team fits (the whole team must have the element that beats the boss)
+      - a lost run is simply tried again (it costs no key), a boss is never paused. When nothing is left to run it leaves
+        and goes back to what the account was doing (the same Resume as Boss Rush). Boss Rush goes before it, Raid and Story wait for it
+
     SAVED SETTINGS (needs writefile + readfile in your executor)
       - the switches, Wait for chosen mythic (and its picks), Banner, Summon tier, Pull size, Keep gems,
         Auto cook, Auto eat, the food pick and Keep in bag are written to CONFIG.SaveFile
         (in your executor's workspace folder) about 2 seconds after you change something
+      - the one exception is Auto Elemental Rush: its switch, boss, team slot, Use keys and Keep keys are saved PER ACCOUNT in
+        AntiAfkElemRush_<UserId>.json (the UserId of the account that runs the script, never the device), so clones that share
+        a workspace folder never overwrite each other's Elemental Rush settings. Everything else stays in the shared file
       - the next time the script starts it reads that file back
       - once the file exists it wins over the CONFIG auto-start values; delete the file to go back to them
       - the script itself does not run after a rejoin: put it in your executor's autoexec folder
@@ -126,6 +143,9 @@ local CONFIG = {
     ClaimOffline = true,                 -- also claim the offline reward after joining (tries up to 3 times)
     ClaimGroup = true,                   -- also try the one-time group reward once per session
     ReplayAutoStart = false,             -- REPLAY: Auto Play Again on when the script starts (first run only, see SaveSettings)
+    ElemAutoStart = false,               -- ELEM: Auto Elemental Rush on when the script starts (first run only, per account)
+    ElemUseKeys = true,                  -- ELEM: after the free wins are used, spend Elemental Keys (1 per WIN) (first run only)
+    ElemKeepKeys = 0,                    -- ELEM: never spend the last N keys (first run only)
     GroupGrace = 90,                     -- GROUPS: seconds a joiner may be missing from a running raid before the host restarts it (minimum 30)
     GroupMaxRestarts = 2,                -- GROUPS: most restarts the host does in 10 minutes
 }
@@ -2929,7 +2949,9 @@ end
 -- NOT seen in the log (taken from another script, so watch the status line): "quit" after the last boss,
 -- and Shared.BossRush.RestLeft for the cooldown.
 -- Nothing polls the game: the Battle messages drive a rush, one slow loop only starts the next one.
-local Modes = { slots = { infinite = 0, rush = 0, raid = 0 } } -- 0 = leave the team alone
+-- 0 = leave the team alone (the dropdowns call it "Current"). story / world / guild are new: Story is used by Auto Story replay,
+-- world and guild are only stored for now (those modes are not in the script yet)
+local Modes = { slots = { infinite = 0, rush = 0, raid = 0, story = 0, world = 0, guild = 0 } }
 
 function Modes.slotMax()
     return math.max(1, math.floor(tonumber(Game.Defs and Game.Defs.TeamSlots) or 5))
@@ -2999,6 +3021,8 @@ function Resume.observe(kind, payload)
     if kind == "state" then
         if payload.rush ~= nil then
             Resume.kind = "rush"
+        elseif payload.erush ~= nil then -- ELEM
+            Resume.kind = "erush"
         elseif payload.raid ~= nil then
             Resume.kind = "raid"
         elseif type(story) == "table" then
@@ -3009,6 +3033,8 @@ function Resume.observe(kind, payload)
     elseif kind == "wave" then
         if payload.rush ~= nil then
             Resume.kind = "rush"
+        elseif payload.erush ~= nil then -- ELEM
+            Resume.kind = "erush"
         elseif payload.raid ~= nil then
             Resume.kind = "raid"
         elseif type(story) == "table" then
@@ -3233,6 +3259,7 @@ local Group = {
     last = "",
 }
 
+local Elem -- ELEM: defined right below Rush, declared here so Rush can look at it
 local Rush = {
     on = false,
     id = "bijuu",       -- the rush to run (the one seen in the log); the list is filled from the game's own data
@@ -3349,6 +3376,10 @@ function Rush.step()
         Rush.active = false -- a rush never takes 15 minutes: the end message was missed
     end
     if Resume.busy then return 2 end
+    if Elem.on and Elem.active then -- ELEM
+        Rush.last = "Waiting for Elemental Rush"
+        return 3
+    end
     if Resume.snap and not Resume.on then
         Resume.clear()
     end
@@ -3443,6 +3474,600 @@ function Rush.statusText()
         text = text .. "\nReturn: " .. Resume.last
     end
     return text
+end
+
+
+--========================--
+-- Auto Elemental Rush    --
+--========================--
+-- Every piece of it is marked ELEM (CONFIG, this block, the Modes tab rows, the status line, the switch, the start-up lines
+-- and the Save lines). Read from the game's own Client.Screens.ElemRushUI (decompiled):
+--   * Remotes.Elem (RemoteFunction):
+--       ("start", bossKey)        starts a run. The TRY AGAIN button of the result window sends this very same call
+--       ("leave")                 back to Infinite (the INFINITE button and closing the result window do this)
+--       ("slot", bossKey, slot)   which team slot a boss uses. Sent only when Elemental Team Slot is not Off (see Elem.syncBossSlot)
+--   * Battle "state" carries erush = { key, domain, elapsed } while a run is on
+--   * the game allows a start when Shared.ElemRush.WinsLeft(data, boss, data.day) > 0 or you own an Elemental Key
+--     (Pets.Eggs(data, "ekey")), and Shared.ElemRush.TeamOk(...) says the whole team has the element that beats the boss
+--   * 3 free wins per boss per day, after that a WIN costs 1 key. A loss never costs a key
+--   * the result window is HUD.ElemResult: ResTime says "BEATEN IN" (won) or "YOUR TEAM FELL AFTER" / "YOU GAVE UP AFTER"
+--     (lost), and it holds the TRY AGAIN button (ElemRetry). The game leaves the result by itself after ResultTimeout
+--     (30 s), so while a run is on the window is looked for every 1.5 s (a handful of instance look-ups)
+-- NOT in the dump (so not used): the name of the Battle message that ends a run. The result window is the signal.
+-- Everything here belongs to ONE account: this Lua state only, nothing in getgenv, and the switch and the picks are saved in
+-- the account's own file (see Elem.flush, below the Save module).
+Elem = {
+    on = false,
+    boss = nil,                  -- the ONE picked boss key (nil until the game's list is known and nothing was saved)
+    slot = 0,                    -- Elemental Team Slot of THIS account: 1-5, 0 = Off (the team is never switched for Elemental Rush)
+    slotSent = nil,              -- "<boss>:<slot>" already handed to the game, so it is sent once and not before every run
+    useKeys = CONFIG.ElemUseKeys ~= false,
+    keep = math.max(0, math.floor(tonumber(CONFIG.ElemKeepKeys) or 0)),
+    session = false,             -- this account is inside Elemental Rush (started here) and has not left yet
+    active = false, activeAt = 0, -- a run is on right now
+    endedAt = 0,                 -- when the last run stopped (the result window needs a moment to open)
+    ready = false,               -- a boss is available: Raid / Story / Boss Rush step aside
+    attachedAt = 0,
+    waitUntil = 0,
+    counted = true,              -- the result on screen has been counted
+    lastKey = nil,               -- the boss of the last run
+    beforeLeft = nil, beforeKeys = nil, -- wins left / keys when the run started (only used when the result text can't be read)
+    fails = 0,
+    runs = 0, wins = 0, losses = 0,
+    retry = nil,                 -- the TRY AGAIN button, once found
+    conn = nil,
+    lastResult = "",
+    last = "Auto Elemental Rush is off",
+}
+
+function Elem.bossName(key)
+    local defs = Game.Defs
+    local boss = defs and type(defs.Bosses) == "table" and defs.Bosses[key]
+    return tostring(boss and boss.name or key)
+end
+
+-- true once both game modules are loaded. (false, nil, nil, true) when one of them could not be loaded at all
+function Elem.modules()
+    local readyRush, rush = Modes.module("ElemRush", "Shared.ElemRush")
+    local readyElements, elements = Modes.module("ElemElements", "Shared.Elements")
+    if not (readyRush and readyElements) then return false end
+    if type(rush) ~= "table" or type(elements) ~= "table" then return false, nil, nil, true end
+    return true, rush, elements
+end
+
+-- adds the game's bosses to the pick list (names come from the game). First run (nothing saved): the first boss of the list
+function Elem.populate()
+    for _ = 1, 40 do
+        if not App.alive then return end
+        local ready, rush = Modes.module("ElemRush", "Shared.ElemRush")
+        if ready then
+            if Elem.group and type(rush) == "table" and type(rush.List) == "table" then
+                Game.waitDefs(function() return App.alive end)
+                for _, key in ipairs(rush.List) do
+                    Elem.group.add(tostring(key), Elem.bossName(key))
+                end
+                if not Elem.boss and rush.List[1] then
+                    Elem.boss = tostring(rush.List[1])
+                    Elem.group.set({ Elem.boss })
+                end
+            end
+            return
+        end
+        task.wait(0.5)
+    end
+end
+
+function Elem.keyCount(data)
+    local pets = Game.Pets
+    if pets and type(pets.Eggs) == "function" then
+        local ok, count = pcall(pets.Eggs, data, "ekey")
+        if ok and tonumber(count) then
+            return math.max(0, math.floor(count))
+        end
+    end
+    return math.max(0, math.floor(tonumber(data.elemKeys) or 0))
+end
+
+-- HUD.ElemResult and the PlayerGui, or nil
+function Elem.window()
+    local playerGui = Player:FindFirstChildOfClass("PlayerGui")
+    local node = playerGui
+    for _, name in ipairs({ "RollBrawl", "HUD", "ElemResult" }) do
+        node = node and node:FindFirstChild(name)
+    end
+    return node, playerGui
+end
+
+-- the result window is on screen (its TRY AGAIN button can be seen)
+function Elem.resultShown()
+    local window, playerGui = Elem.window()
+    if not (window and playerGui) then return false end
+    local button = Elem.retry
+    if not (button and button.Parent and button:IsDescendantOf(window)) then
+        button = window:FindFirstChild("ElemRetry", true)
+        Elem.retry = button
+    end
+    return button ~= nil and button:IsA("GuiButton")
+        and button.AbsoluteSize.X > 0 and button.AbsoluteSize.Y > 0
+        and Replay.shown(button, playerGui) == true
+end
+
+-- true = the run on the result window was won, false = lost, nil = can't tell
+function Elem.resultIsWin()
+    local window = Elem.window()
+    if not window then return nil end
+    local timeLabel = window:FindFirstChild("ResTime", true)
+    if timeLabel and timeLabel:IsA("TextLabel") then
+        local text = string.upper(timeLabel.Text)
+        if string.find(text, "BEATEN IN", 1, true) then return true end
+        if string.find(text, "TEAM FELL", 1, true) or string.find(text, "GAVE UP", 1, true) then return false end
+    end
+    -- the title: "VICTORY!" or "DEFEATED..." (the boss bar of a win also says DEFEATED, but without the dots)
+    for _, item in ipairs(window:GetDescendants()) do
+        if item:IsA("TextLabel") then
+            local text = string.upper(item.Text)
+            if text == "VICTORY!" then return true end
+            if text == "DEFEATED..." then return false end
+        end
+    end
+    return nil
+end
+
+-- counts the result on screen, once
+function Elem.noteResult()
+    if Elem.counted then return end
+    Elem.counted = true
+    local key = Elem.lastKey
+    local name = key and Elem.bossName(key) or "the boss"
+    local win = Elem.resultIsWin()
+    if win == nil then
+        -- the text could not be read: a win lowers the free wins left or the keys, a loss changes neither
+        win = false
+        local data = Data.get()
+        local ready, rush = Elem.modules()
+        if data and ready and key then
+            local okLeft, left = pcall(rush.WinsLeft, data, key, data.day)
+            if okLeft and Elem.beforeLeft and tonumber(left) and tonumber(left) < Elem.beforeLeft then
+                win = true
+            end
+            if Elem.beforeKeys and Elem.keyCount(data) < Elem.beforeKeys then
+                win = true
+            end
+        end
+    end
+    if win then
+        Elem.wins = Elem.wins + 1
+        Elem.lastResult = "Won against " .. name
+    else
+        Elem.losses = Elem.losses + 1
+        Elem.lastResult = "Lost against " .. name .. ", trying again"
+    end
+    Elem.waitUntil = math.max(Elem.waitUntil, os.clock() + 1.2) -- let the game's data catch up before the next choice
+end
+
+-- the picked boss: (key, paysWithAKey) or (nil, false, why). A free win is used first, a key only when keys are allowed
+function Elem.pick(data, rush, elements)
+    local key = Elem.boss
+    if not key then return nil, false, "no boss is picked" end
+    local list = rush.List
+    if type(list) ~= "table" then return nil, false, "the game has no boss list" end
+    if not table.find(list, key) then
+        return nil, false, Elem.bossName(key) .. " is not in the game's boss list"
+    end
+    local okCall, teamOk = pcall(function()
+        return rush.TeamOk(data, key, elements, rush.TeamOf(data, key))
+    end)
+    if not (okCall and teamOk) then
+        if Elem.slot >= 1 then
+            return nil, false, string.format("the team in slot %d does not fit %s (the whole team needs the element that beats it)",
+                Elem.slot, Elem.bossName(key))
+        end
+        return nil, false, Elem.bossName(key) .. ": the team of its slot does not fit, change it in the game's Elemental Rush window"
+    end
+    local okLeft, left = pcall(rush.WinsLeft, data, key, data.day)
+    if okLeft and (tonumber(left) or 0) > 0 then
+        return key, false
+    end
+    local keys = Elem.keyCount(data)
+    if not Elem.useKeys then
+        return nil, false, "no free wins left today (keys are off)"
+    elseif keys <= Elem.keep then
+        return nil, false, string.format("no free wins left today (keys: %d, keeping %d)", keys, Elem.keep)
+    end
+    return key, true
+end
+
+-- Elemental Team Slot: tells the game which team slot the picked boss uses (the ("slot", boss, slot) call that the game's own
+-- Elemental Rush window sends, read from its decompiled screen). Off = nothing is sent. It is sent once per boss + slot, not before
+-- every run. Returns true (nothing to do / already sent), nil (sent just now: give the game's data a moment) or false, reason
+function Elem.syncBossSlot(remote)
+    local key, slot = Elem.boss, Elem.slot
+    if slot < 1 or not key then return true end
+    local mark = key .. ":" .. tostring(slot)
+    if Elem.slotSent == mark then return true end
+    local result, message = Net.invoke(remote, 8, "slot", key, slot)
+    if not result or (result.ok == false and result.msg) then
+        return false, tostring((result and result.msg) or message or "refused")
+    end
+    Elem.slotSent = mark
+    return nil
+end
+
+-- the Battle "state" message says when a run is on (erush) and which boss it is
+function Elem.attach()
+    if Elem.conn then return end
+    local remote = Net.get("Battle")
+    if not (remote and remote:IsA("RemoteEvent")) then return end
+    Elem.conn = connect(remote.OnClientEvent, function(kind, payload)
+        if type(payload) ~= "table" then return end
+        if kind == "state" or kind == "wave" then
+            Resume.observe(kind, payload) -- what the account is doing (Infinite / Story / Raid), so "Detecting" ends within a wave or two
+        end
+        if kind ~= "state" then return end
+        local erush = payload.erush
+        if type(erush) == "table" then
+            if not Elem.active then
+                Elem.active, Elem.activeAt, Elem.counted, Elem.endedAt = true, os.clock(), false, 0
+            end
+            if type(erush.key) == "string" then
+                Elem.lastKey = erush.key
+            end
+        elseif Elem.active and os.clock() - Elem.activeAt > 5 then
+            Elem.active, Elem.endedAt = false, os.clock()
+        end
+    end)
+end
+
+function Elem.detach()
+    disconnect(Elem.conn)
+    Elem.conn = nil
+end
+
+-- out of Elemental Rush for good (nothing left to run, Boss Rush is next, or the switch went off): leave the result
+-- window if it is still there, then put this account back where it was
+function Elem.endSession(reason)
+    if not Elem.session then return end
+    Elem.session = false
+    Elem.slotSent = nil -- the next session sends the slot again (the player may have changed it in the game's window meanwhile)
+    Resume.busy = true
+    task.wait(0.5)
+    local remote = Net.get("Elem")
+    if remote and remote:IsA("RemoteFunction") and Elem.resultShown() then
+        Net.invoke(remote, 8, "leave")
+        task.wait(0.5)
+    end
+    Elem.active = false
+    if Resume.on and Resume.snap then
+        pcall(Resume.restore) -- this account's own previous mode and team
+        Elem.last = reason .. ". " .. Resume.last
+    else
+        Modes.useSlot(Modes.slots.infinite)
+        Elem.last = reason .. ". Back in Infinite"
+    end
+    Resume.busy = false
+end
+
+-- the one slow loop. returns the seconds to sleep
+function Elem.step()
+    Elem.ready = false
+    if Resume.busy then return 2 end
+
+    -- Boss Rush has its own hourly cooldown and goes first
+    if Rush.on and (Rush.active or Rush.ready) and not Elem.active then
+        if Elem.session then
+            Elem.endSession("Boss Rush is next")
+            return 2
+        end
+        Elem.last = "Waiting for Boss Rush"
+        return 3
+    end
+
+    local resultUp = Elem.resultShown()
+    if Elem.active and not resultUp then
+        if os.clock() - Elem.activeAt < 1500 then return 1.5 end
+        Elem.active, Elem.endedAt = false, os.clock() -- 25 minutes: the end was missed
+    end
+    if resultUp then
+        if Elem.active then
+            Elem.active, Elem.endedAt = false, os.clock()
+        end
+        if not Elem.lastKey then
+            -- a result this script did not start (the switch went on while one was open): leave it
+            local remote = Net.get("Elem")
+            if remote and remote:IsA("RemoteFunction") then
+                Net.invoke(remote, 8, "leave")
+            end
+            Elem.counted = true
+            Elem.waitUntil = os.clock() + 2
+            Elem.last = "Closed a result window from before"
+            return 2
+        end
+        Elem.noteResult()
+    elseif Elem.session and Elem.endedAt > 0 and os.clock() - Elem.endedAt < 6 then
+        return 1 -- the run just ended: the result window is about to open
+    end
+
+    if os.clock() < Elem.waitUntil then return 1.5 end
+    local ready, rush, elements, missing = Elem.modules()
+    if missing then
+        Elem.last = "The game's Elemental Rush module could not be loaded"
+        return 30
+    end
+    if not ready then
+        Elem.last = "Loading the game's Elemental Rush data"
+        return 1
+    end
+    local data = Data.get()
+    if not data then
+        Elem.last = "Waiting for your account data"
+        return 5
+    end
+
+    if not Elem.session and not resultUp then
+        -- still owed from an earlier session (a restart or rejoin in the middle): go back first
+        if Resume.snap and not Resume.on then
+            Resume.clear()
+        end
+        if Resume.snap then
+            if os.clock() >= Resume.retryAt then
+                pcall(Resume.restore)
+            end
+            return 3
+        end
+    end
+
+    local remote = Net.get("Elem")
+    if not (remote and remote:IsA("RemoteFunction")) then
+        Elem.last = "No Elem remote found"
+        return 30
+    end
+
+    -- Elemental Team Slot (Off = this block does nothing): the game has to know the boss's slot BEFORE the team is checked
+    local synced, slotWhy = Elem.syncBossSlot(remote)
+    if synced == false then
+        Elem.fails = Elem.fails + 1
+        Elem.last = string.format("Team slot %d: %s", Elem.slot, slotWhy)
+        Elem.waitUntil = os.clock() + (Elem.fails >= 3 and 60 or 20)
+        return 5
+    elseif synced == nil then
+        Elem.waitUntil = os.clock() + 1.5 -- the game's data needs a moment to show the new slot
+        return 1.5
+    end
+
+    local key, viaKey, why = Elem.pick(data, rush, elements)
+    if not key then
+        if Elem.session then
+            Elem.endSession("Done for now: " .. tostring(why))
+            return 5
+        end
+        Elem.last = "Nothing to run: " .. tostring(why)
+        return 30
+    end
+    Elem.ready = true
+
+    local captured = false
+    if not Elem.session then
+        -- coming from Infinite, Story or a raid
+        if Resume.on and not Resume.kind and os.clock() - Elem.attachedAt < 15 then
+            Elem.last = "Detecting what this account is doing"
+            return 2
+        end
+        local hadSnap = Resume.snap ~= nil
+        local snap = Resume.on and Resume.capture() or nil
+        captured = snap ~= nil and not hadSnap
+        if Raid.on and (Raid.active or Group.party) then
+            Elem.last = "Leaving the raid for Elemental Rush"
+            Raid.leave()
+            task.wait(1.5)
+        end
+        if snap and snap.kind == "story" then
+            Resume.leaveStory()
+        end
+    elseif resultUp and key ~= Elem.lastKey then
+        -- another boss than the one on the result window: leave it first, then start the new one
+        Net.invoke(remote, 8, "leave")
+        task.wait(1)
+    end
+
+    -- the same switch the other modes use, right before the run (after Raid / Story were left). Off = the team stays as it is.
+    -- If the slot can not be equipped (an empty slot), nothing is started: a win with the wrong team could cost a key
+    if Elem.slot >= 1 and not Modes.useSlot(Elem.slot) then
+        Elem.fails = Elem.fails + 1
+        Elem.last = string.format("Team slot %d could not be equipped (is it empty?)", Elem.slot)
+        Elem.waitUntil = os.clock() + (Elem.fails >= 3 and 60 or 20)
+        if captured and Resume.snap then
+            pcall(Resume.restore) -- nothing changed in the end: put the account back where it was
+        end
+        return 3
+    end
+
+    local okLeft, left = pcall(rush.WinsLeft, data, key, data.day)
+    local keysNow = Elem.keyCount(data)
+    local result, message = Net.invoke(remote, 8, "start", key)
+    local started = result and result.ok == true
+    if not started then
+        task.wait(1.5)
+        started = Elem.active and Elem.lastKey == key -- the game's own "state" message says it started anyway
+    end
+    if started then
+        Elem.active, Elem.activeAt, Elem.counted, Elem.endedAt = true, os.clock(), false, 0
+        Elem.lastKey, Elem.session, Elem.fails = key, true, 0
+        Elem.runs = Elem.runs + 1
+        Elem.beforeLeft = okLeft and tonumber(left) or nil
+        Elem.beforeKeys = keysNow
+        Elem.last = string.format("Fighting %s%s", Elem.bossName(key), viaKey and " (a win costs 1 key)" or "")
+        return 1.5
+    end
+
+    Elem.fails = Elem.fails + 1
+    Elem.last = "Elemental Rush: " .. tostring((result and result.msg) or message or "refused")
+    Elem.waitUntil = os.clock() + (Elem.fails >= 3 and 60 or 20)
+    if captured and Resume.snap then
+        pcall(Resume.restore) -- nothing changed in the end: put the account back where it was
+    end
+    return 3
+end
+
+-- switched off in the middle of a run: the run is never abandoned. Wait (a look every 2 s, nothing else) until it has ended, then
+-- leave the result window and put this account back where it was. Gives up after 15 minutes; the restore it still owes is then
+-- done by the next Boss Rush / Elemental step. Switching on again cancels this.
+function Elem.windDown()
+    startLoop("elem-stop", function(isAlive)
+        local untilAt = os.clock() + 900
+        while isAlive() and not Elem.on and Elem.session and os.clock() < untilAt do
+            if Elem.resultShown() or (not Elem.active and os.clock() - Elem.endedAt > 3) then
+                Elem.endSession("Switched off")
+                break
+            end
+            sleep(2, isAlive)
+        end
+        if not Elem.on then
+            Elem.detach()
+        end
+    end)
+end
+
+function Elem.setOn(on)
+    on = on and true or false
+    if Elem.on == on then return end
+    Elem.on = on
+    stopLoop("elem")
+    stopLoop("elem-stop")
+    Elem.slotSent = nil
+    if not on then
+        Elem.ready = false
+        Elem.retry = nil
+        Elem.last = "Auto Elemental Rush is off"
+        if Elem.session and Elem.active then
+            Elem.windDown() -- keeps the listener until the run is over
+        else
+            Elem.detach()
+            if Elem.session then
+                task.spawn(Elem.endSession, "Switched off")
+            end
+        end
+        return
+    end
+    Elem.last = "Auto Elemental Rush is on"
+    Elem.attachedAt = os.clock()
+    Elem.waitUntil = 0
+    Elem.fails = 0
+    pcall(Elem.attach)
+    startLoop("elem", function(isAlive)
+        while isAlive() and Elem.on do
+            local ok, pause = pcall(Elem.step)
+            if not ok then
+                Elem.last = "Error: " .. tostring(pause)
+                pause = 10
+            end
+            sleep(tonumber(pause) or 5, isAlive)
+        end
+    end)
+end
+
+function Elem.statusText()
+    local text = string.format("%s  |  runs: %d, won: %d, lost: %d", Elem.last, Elem.runs, Elem.wins, Elem.losses)
+    if Elem.lastResult ~= "" then
+        text = text .. "\n" .. Elem.lastResult
+    end
+    local data = Data.get()
+    if data then
+        text = text .. "  |  keys: " .. formatNumber(Elem.keyCount(data))
+    end
+    return text
+end
+
+
+--========================--
+-- Infinite Waves team slot, kept --
+--========================--
+-- The Infinite slot used to be put on only when another mode handed the account back to Infinite, so a team swapped by hand while
+-- sitting in Infinite stayed as it was. While the slot is NOT "Current", one slow check now puts it back. It only acts when:
+--   * the account is in Infinite (known from the game's own Battle messages, the same ones Resume reads: nothing is polled),
+--   * no automation is using the team (Boss Rush, Elemental Rush, Raid, a return to a previous mode owed, a Story stage),
+--   * and the wrong slot was equipped on two checks in a row, so a change in the middle of something else is left alone.
+-- Every check is one cached data read, every 5 s. Current = no loop and no listener at all.
+Modes.inf = { kind = nil, conn = nil, off = 0, last = "" }
+
+function Modes.infObserve(kind, payload)
+    if type(payload) ~= "table" or (kind ~= "state" and kind ~= "wave") then return end
+    local inf = Modes.inf
+    if payload.rush ~= nil then
+        inf.kind = "rush"
+    elseif payload.erush ~= nil then
+        inf.kind = "erush"
+    elseif payload.raid ~= nil then
+        inf.kind = "raid"
+    elseif type(payload.story) == "table" then
+        inf.kind = "story"
+    elseif kind == "state" or inf.kind == nil then
+        inf.kind = "infinite"
+    end
+end
+
+function Modes.infAttach()
+    if Modes.inf.conn then return end
+    local remote = Net.get("Battle")
+    if not (remote and remote:IsA("RemoteEvent")) then return end
+    Modes.inf.conn = connect(remote.OnClientEvent, Modes.infObserve)
+end
+
+-- true while something else is in charge of the team
+function Modes.infBusy()
+    if Resume.busy or Resume.snap then return true end
+    if Raid.on or Group.party then return true end
+    if Rush.on and (Rush.active or Rush.ready) then return true end
+    if Elem.on and (Elem.session or Elem.active or Elem.ready) then return true end
+    return false
+end
+
+-- one check. returns the seconds to sleep
+function Modes.infStep()
+    local wanted = Modes.slots.infinite
+    local inf = Modes.inf
+    if wanted < 1 then return 5 end
+    pcall(Modes.infAttach)
+    if (inf.kind or Resume.kind) ~= "infinite" or Modes.infBusy() then
+        inf.off = 0
+        return 5
+    end
+    local data = Data.get()
+    if not data then return 5 end
+    if tonumber(data.teamSlot) == wanted then
+        inf.off = 0
+        return 5
+    end
+    inf.off = inf.off + 1
+    if inf.off < 2 then return 5 end
+    inf.off = 0
+    if Modes.useSlot(wanted) then
+        inf.last = string.format("Put the team back on slot %d", wanted)
+        return 5
+    end
+    inf.last = string.format("Slot %d could not be equipped (is it empty?)", wanted)
+    return 60
+end
+
+-- starts or stops the keeper to match the dropdown. Safe to call any number of times
+function Modes.syncInfinite()
+    stopLoop("infslot")
+    if Modes.slots.infinite < 1 then
+        disconnect(Modes.inf.conn)
+        Modes.inf.conn, Modes.inf.kind, Modes.inf.off, Modes.inf.last = nil, nil, 0, ""
+        return
+    end
+    Modes.inf.off = 0
+    pcall(Modes.infAttach)
+    startLoop("infslot", function(isAlive)
+        while isAlive() and Modes.slots.infinite >= 1 do
+            local ok, pause = pcall(Modes.infStep)
+            if not ok then
+                Modes.inf.last = "Error: " .. tostring(pause)
+                pause = 10
+            end
+            sleep(tonumber(pause) or 5, isAlive)
+        end
+    end)
 end
 
 
@@ -4171,6 +4796,10 @@ function Raid.step()
     if os.clock() < Raid.waitUntil then return 2 end
     if Rush.on and (Rush.active or Rush.ready) then
         Raid.last = "Waiting for Boss Rush"
+        return 3
+    end
+    if Elem.on and (Elem.active or Elem.ready) then -- ELEM
+        Raid.last = "Waiting for Elemental Rush"
         return 3
     end
     local remote = Net.get("Raid")
@@ -4946,6 +5575,10 @@ function Story.finish(info)
         Story.last = "Waiting for Boss Rush"
         return
     end
+    if Elem.on and (Elem.active or Elem.ready or Resume.busy) then -- ELEM
+        Story.last = "Waiting for Elemental Rush"
+        return
+    end
     local stage, diff = tonumber(info.stage), tonumber(info.diff)
     local pickStage, pickDiff = stage, diff
     if Story.mode == "next" and info.win and tonumber(info.nextStage) and tonumber(info.nextDiff) then
@@ -4954,6 +5587,7 @@ function Story.finish(info)
     if not (pickStage and pickDiff) then return end
     Story.busy = true
     task.wait(0.3) -- the server needs a moment to close the stage
+    local switched = Modes.useSlot(Modes.slots.story) -- 0 = Current: nothing happens
     local remote = Net.get("Story")
     local started, reason = false, "no Story remote"
     if remote and remote:IsA("RemoteFunction") then
@@ -4973,7 +5607,8 @@ function Story.finish(info)
     end
     if started then
         Story.runs = Story.runs + 1
-        Story.last = string.format("Stage %d (difficulty %d) started", pickStage, pickDiff)
+        Story.last = string.format("Stage %d (difficulty %d) started%s", pickStage, pickDiff,
+            switched and "" or ", team slot not switched")
     else
         Story.last = "Story: " .. reason .. ". Stopped after 3 tries"
     end
@@ -5088,6 +5723,9 @@ function Save.load()
         slotInfinite = type(raw.slotInfinite) == "number" and math.clamp(math.floor(raw.slotInfinite), 0, 9) or nil,
         slotRush = type(raw.slotRush) == "number" and math.clamp(math.floor(raw.slotRush), 0, 9) or nil,
         slotRaid = type(raw.slotRaid) == "number" and math.clamp(math.floor(raw.slotRaid), 0, 9) or nil,
+        slotStory = type(raw.slotStory) == "number" and math.clamp(math.floor(raw.slotStory), 0, 9) or nil,
+        slotWorld = type(raw.slotWorld) == "number" and math.clamp(math.floor(raw.slotWorld), 0, 9) or nil,
+        slotGuild = type(raw.slotGuild) == "number" and math.clamp(math.floor(raw.slotGuild), 0, 9) or nil,
         raid = cleanBool(raw.autoRaid),
         raidBosses = cleanList(raw.raidBosses, nil, 20),
         raidDiffs = cleanList(raw.raidDiffs, nil, 3),
@@ -5151,6 +5789,9 @@ function Save.signature()
         tostring(Modes.slots.infinite),
         tostring(Modes.slots.rush),
         tostring(Modes.slots.raid),
+        tostring(Modes.slots.story),
+        tostring(Modes.slots.world),
+        tostring(Modes.slots.guild),
         tostring(Raid.on),
         table.concat(sortedCopy(Raid.bosses), ","),
         table.concat(sortedCopy(Raid.diffs), ","),
@@ -5223,6 +5864,9 @@ function Save.flush()
             slotInfinite = Modes.slots.infinite,
             slotRush = Modes.slots.rush,
             slotRaid = Modes.slots.raid,
+            slotStory = Modes.slots.story,
+            slotWorld = Modes.slots.world,
+            slotGuild = Modes.slots.guild,
             autoRaid = Raid.on,
             raidBosses = sortedCopy(Raid.bosses),
             raidDiffs = sortedCopy(Raid.diffs),
@@ -5266,6 +5910,102 @@ function Save.flush()
         Save.state = "saved"
     else
         Save.state = "failed" -- stop trying instead of failing again every 2 seconds
+    end
+end
+
+-- ELEM: the Elemental Rush switch, boss and team slot are saved PER ACCOUNT, in their own file named by the UserId (never by the
+-- device), so clones that share a workspace folder never overwrite each other's Elemental Rush settings. Every other setting of the
+-- script still goes to the shared file above, exactly as before. Same rule as Resume: only a file with this account's userId is used.
+--   * nothing but this account ever writes these two files, so there is no other writer to collide with
+--   * the backup is written second: if the first write is ever cut short, the backup still holds the last complete copy, and a
+--     file that can not be read back falls back to it (and, failing that, to the defaults)
+--   * a file is only written when something changed (about 2 s after the change, by the save loop), never on a timer
+Elem.file = "AntiAfkElemRush_" .. tostring(Player.UserId) .. ".json"
+Elem.backup = "AntiAfkElemRush_" .. tostring(Player.UserId) .. ".bak.json"
+Elem.baseline, Elem.armed, Elem.saveFailed, Elem.savedOn = nil, false, false, nil
+
+function Elem.signature()
+    return table.concat({
+        tostring(Elem.on),
+        tostring(Elem.boss),
+        tostring(Elem.slot),
+        tostring(Elem.useKeys),
+        string.format("%.0f", Elem.keep),
+    }, "|")
+end
+
+-- one file, checked: nil = missing, unreadable, or not this account's
+function Elem.readFile(path)
+    if typeof(isfile) == "function" then
+        local okFile, exists = pcall(isfile, path)
+        if not (okFile and exists) then return nil end
+    end
+    local okRead, text = pcall(readfile, path)
+    if not (okRead and type(text) == "string") then return nil end
+    local okDecode, raw = pcall(function()
+        return HttpService:JSONDecode(text)
+    end)
+    if not (okDecode and type(raw) == "table") then return nil end
+    if tonumber(raw.userId) ~= Player.UserId then return nil end -- only this account's own file
+    return raw
+end
+
+-- reads this account's file and applies it. Runs before the Modes tab is built, so the rows start with these values
+function Elem.applySaved()
+    if not Save.active then return end
+    local raw = Elem.readFile(Elem.file) or Elem.readFile(Elem.backup)
+    if not raw then return end
+    if raw.autoElem == true or raw.autoElem == false then
+        Elem.savedOn = raw.autoElem
+    end
+    if raw.useKeys == true or raw.useKeys == false then
+        Elem.useKeys = raw.useKeys
+    end
+    if type(raw.keep) == "number" then
+        Elem.keep = math.clamp(math.floor(raw.keep), 0, 1000000)
+    end
+    if type(raw.boss) == "string" and raw.boss ~= "" and #raw.boss <= 40 then
+        Elem.boss = raw.boss
+    elseif type(raw.bosses) == "table" then
+        -- a file from the build that allowed several bosses: the first one of its list stays
+        for _, key in ipairs(raw.bosses) do
+            if type(key) == "string" and key ~= "" and #key <= 40 then
+                Elem.boss = key
+                break
+            end
+        end
+    end
+    if type(raw.slot) == "number" then
+        Elem.slot = math.clamp(math.floor(raw.slot), 0, 5) -- 0 = Off
+    end
+end
+
+function Elem.arm()
+    Elem.baseline = Elem.signature()
+    Elem.armed = true
+end
+
+-- writes this account's file if something changed since the last write
+function Elem.flush()
+    if not (Save.active and Elem.armed) or Elem.saveFailed then return end
+    local signature = Elem.signature()
+    if signature == Elem.baseline then return end
+    local okEncode, text = pcall(function()
+        return HttpService:JSONEncode({
+            version = 2,
+            userId = Player.UserId,
+            autoElem = Elem.on,
+            boss = Elem.boss,
+            slot = Elem.slot,
+            useKeys = Elem.useKeys,
+            keep = Elem.keep,
+        })
+    end)
+    if okEncode and pcall(writefile, Elem.file, text) then
+        pcall(writefile, Elem.backup, text)
+        Elem.baseline = signature
+    else
+        Elem.saveFailed = true -- stop trying instead of failing again every 2 seconds
     end
 end
 
@@ -5422,7 +6162,7 @@ makeLabel({
     Size = UDim2.new(1, -110, 1, 0),
     Font = Enum.Font.GothamBold,
     TextSize = 13,
-    Text = "Anti AFK + Summon  26j",
+    Text = "Anti AFK + Summon  26m",
     ZIndex = 2,
 })
 
@@ -5964,6 +6704,7 @@ end
 -- settings from the last session (nil on the first run, or when saving is off / unsupported).
 -- pick(saved, fallback) gives the saved on/off value if there is one, else the CONFIG value.
 local Saved = Save.load()
+Elem.applySaved() -- ELEM: its switch and picks come from this account's own file
 local function pick(saved, fallback)
     if saved ~= nil then
         return saved
@@ -5979,6 +6720,9 @@ if Saved then
     if Saved.slotInfinite then Modes.slots.infinite = Saved.slotInfinite end
     if Saved.slotRush then Modes.slots.rush = Saved.slotRush end
     if Saved.slotRaid then Modes.slots.raid = Saved.slotRaid end
+    if Saved.slotStory then Modes.slots.story = Saved.slotStory end
+    if Saved.slotWorld then Modes.slots.world = Saved.slotWorld end
+    if Saved.slotGuild then Modes.slots.guild = Saved.slotGuild end
     if Saved.raidBosses and #Saved.raidBosses > 0 then Raid.bosses = Saved.raidBosses end
     if Saved.raidDiffs and #Saved.raidDiffs > 0 then Raid.diffs = Saved.raidDiffs end
     if Saved.crestChoices and #Saved.crestChoices > 0 then
@@ -6682,6 +7426,35 @@ Rush.status = makeLabel({
     Text = Rush.last,
 })
 
+-- ELEM: Elemental Rush
+section("Elemental Rush")
+Elem.ui = switchRow("Auto Elemental Rush", "Fights the picked boss and tries again after each run")
+Elem.group = chipGroup("Elemental boss", {}, { Elem.boss }, 2, function(list)
+    if list[1] then Elem.boss = list[1] end -- one boss at a time: picking another replaces the old pick
+end)
+Elem.slotGroup = chipGroup("Elemental team slot", {}, { tostring(Elem.slot) }, 1, function(list)
+    local value = tonumber(list[1])
+    if value and value >= 0 and value <= 5 then Elem.slot = math.floor(value) end -- this account only (0 = Off)
+end)
+for slot = 1, 5 do
+    Elem.slotGroup.add(tostring(slot), slot == 5 and "Slot 5 (PVP)" or ("Slot " .. slot))
+end
+Elem.slotGroup.add("0", "Off")
+Elem.keysUi = switchRow("Use Elemental Keys", "After the 3 free wins a day, each win costs 1 key")
+Ui.elemKeepBox = numberRow("Keep keys", Elem.keep, function(value)
+    Elem.keep = math.clamp(math.floor(value), 0, 1000000)
+    Ui.elemKeepBox.Text = tostring(Elem.keep)
+end)
+Elem.status = makeLabel({
+    Parent = row(58),
+    Size = UDim2.fromScale(1, 1),
+    TextSize = 11,
+    TextColor3 = C.sub,
+    TextWrapped = true,
+    TextYAlignment = Enum.TextYAlignment.Top,
+    Text = Elem.last,
+})
+
 section("Raid")
 Raid.ui = switchRow("Auto Raid", "Starts raids and keeps them going")
 Raid.bossGroup = chipGroup("Raid boss", { "raid_gun" }, Raid.bosses, 1, function(list)
@@ -6766,19 +7539,38 @@ Story.status = makeLabel({
     Text = Story.statusText(),
 })
 
-section("Team slots (0 = leave the team alone)")
-Ui.slotInfiniteBox = numberRow("Infinite team slot", Modes.slots.infinite, function(value)
-    Modes.slots.infinite = Modes.clampSlot(value)
-    Ui.slotInfiniteBox.Text = tostring(Modes.slots.infinite)
-end)
-Ui.slotRushBox = numberRow("Boss Rush team slot", Modes.slots.rush, function(value)
-    Modes.slots.rush = Modes.clampSlot(value)
-    Ui.slotRushBox.Text = tostring(Modes.slots.rush)
-end)
-Ui.slotRaidBox = numberRow("Raid team slot", Modes.slots.raid, function(value)
-    Modes.slots.raid = Modes.clampSlot(value)
-    Ui.slotRaidBox.Text = tostring(Modes.slots.raid)
-end)
+section("Team slots")
+-- one dropdown per mode. The value is stored exactly as before: Modes.slots[mode] = 0 (Current) or the slot number 1-5
+function Ui.slotDropdown(title, mode)
+    local group = chipGroup(title, {}, { tostring(Modes.slots[mode]) }, 1, function(list)
+        local value = tonumber(list[1])
+        if value and value >= 0 and value <= 5 then
+            local changed = Modes.slots[mode] ~= math.floor(value)
+            Modes.slots[mode] = math.floor(value)
+            if changed and mode == "infinite" then pcall(Modes.syncInfinite) end
+        end
+    end)
+    group.add("0", "Current")
+    for slot = 1, 5 do
+        group.add(tostring(slot), slot == 5 and "Slot 5 (PVP)" or ("Slot " .. slot))
+    end
+    return group
+end
+Ui.slotInfinite = Ui.slotDropdown("Infinite Waves", "infinite")
+Ui.slotStory = Ui.slotDropdown("Story", "story")
+Ui.slotRush = Ui.slotDropdown("Boss Rush", "rush")
+Ui.slotRaid = Ui.slotDropdown("Raid", "raid")
+Ui.slotWorld = Ui.slotDropdown("World Boss", "world")
+Ui.slotGuild = Ui.slotDropdown("Guild Boss", "guild")
+Ui.slotHint = makeLabel({
+    Parent = row(30),
+    Size = UDim2.fromScale(1, 1),
+    TextSize = 11,
+    TextColor3 = C.sub,
+    TextWrapped = true,
+    TextYAlignment = Enum.TextYAlignment.Top,
+    Text = "Current: the slot in use stays",
+})
 
 -- Gear: Auto Crest and Auto Reforge
 usePage(7)
@@ -6843,6 +7635,8 @@ local function syncSwitches()
     Ui.claimSwitch.draw(Claim.on)
     Replay.ui.draw(Replay.on) -- REPLAY
     Rush.ui.draw(Rush.on)
+    Elem.ui.draw(Elem.on) -- ELEM
+    Elem.keysUi.draw(Elem.useKeys)
     Resume.ui.draw(Resume.on)
     Raid.ui.draw(Raid.on)
     Story.ui.draw(Story.on)
@@ -6865,7 +7659,7 @@ local function syncSwitches()
     Tabs.mark(3, Food.cook or Food.eat)
     Tabs.mark(4, Hook.gemsOn or Hook.gearOn)
     Tabs.mark(5, Trade.send or Trade.accept)
-    Tabs.mark(6, Rush.on or Raid.on or Story.on)
+    Tabs.mark(6, Rush.on or Raid.on or Story.on or Elem.on)
     Tabs.mark(7, Crest.on or Reforge.on)
 end
 
@@ -7013,8 +7807,10 @@ end
 
 function Ui.refreshModes()
     setText(Rush.status, Rush.statusText())
+    setText(Elem.status, Elem.statusText()) -- ELEM
     setText(Raid.status, Raid.statusText())
     setText(Story.status, Story.statusText())
+    setText(Ui.slotHint, "Current: the slot in use stays" .. (Modes.inf.last ~= "" and ("\nInfinite Waves: " .. Modes.inf.last) or ""))
     pcall(Group.syncUnits)
 end
 
@@ -7084,6 +7880,18 @@ end)
 
 connect(Rush.ui.hit.Activated, function()
     Rush.setOn(not Rush.on)
+    syncSwitches()
+    refresh()
+end)
+
+connect(Elem.ui.hit.Activated, function() -- ELEM
+    Elem.setOn(not Elem.on)
+    syncSwitches()
+    refresh()
+end)
+
+connect(Elem.keysUi.hit.Activated, function()
+    Elem.useKeys = not Elem.useKeys
     syncSwitches()
     refresh()
 end)
@@ -7244,6 +8052,7 @@ end)
 function App.Unload()
     if not App.alive then return end
     pcall(Save.flush) -- first, while the switches still show what you picked
+    pcall(Elem.flush) -- ELEM
     App.alive = false
     if App.StopDrag then
         App.StopDrag()
@@ -7489,8 +8298,13 @@ end
 task.spawn(Rush.populate) -- fills the rush list once the game's module is loaded
 task.spawn(Crest.populate) -- fills the crest list the same way
 task.spawn(Raid.populate) -- and the raid boss list
+task.spawn(Elem.populate) -- ELEM: and the Elemental Rush boss list
+pcall(Modes.syncInfinite) -- keeps the Infinite Waves team slot, only when it is not "Current"
 if pick(Saved and Saved.rush, false) then
     Rush.setOn(true)
+end
+if pick(Elem.savedOn, CONFIG.ElemAutoStart) then -- ELEM
+    Elem.setOn(true)
 end
 if pick(Saved and Saved.raid, false) then
     Raid.setOn(true)
@@ -7536,12 +8350,14 @@ pcall(refresh)
 
 -- from here on, any change to a switch or a pick is written to the file within ~2 seconds
 Save.arm()
+Elem.arm() -- ELEM
 if Save.active then
     startLoop("save", function(isAlive)
         while isAlive() do
             sleep(2, isAlive)
             if isAlive() then
                 pcall(Save.flush)
+                pcall(Elem.flush) -- ELEM
             end
         end
     end)
