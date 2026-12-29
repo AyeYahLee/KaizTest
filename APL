@@ -1,4 +1,4 @@
--- AntiAfk + AutoSummon | BUILD 2026-12-30c | Raid role "No Raid" (this account skips Raid, the others keep going) | Auto Story: plays the stage you pick (chapter, stage, difficulty from the game's own Shared.Story), then replays it or goes on | Auto Trade: separate Send / Accept player lists (shared by every clone) | Auto Guild Boss + Auto World Boss + one priority order for every fighting mode (see Prio)
+-- AntiAfk + AutoSummon | BUILD 2026-12-30d (+ Auto claim: daily VIP XP, claimed only when the game says it is ready) | Raid role "No Raid" (this account skips Raid, the others keep going) | Auto Story: plays the stage you pick (chapter, stage, difficulty from the game's own Shared.Story), then replays it or goes on | Auto Trade: separate Send / Accept player lists (shared by every clone) | Auto Guild Boss + Auto World Boss + one priority order for every fighting mode (see Prio)
 -- Priority when several are on: 1 World Boss, 2 Boss Rush, 3 Guild Boss, 4 Elemental Rush, 5 Raid, 6 everything else. Guild Boss and World Boss
 -- use the shared team slots and the shared settings file like every other mode. Elemental Rush and Auto Story are the per-account ones.
 -- (build 2026-12-27f: Auto Elemental Rush (one boss, own team slot) + Infinite slot kept | its settings are saved per account
@@ -161,6 +161,7 @@ local CONFIG = {
     ClaimTimeout = 15,                   -- seconds to wait for the server to answer a claim
     ClaimOffline = true,                 -- also claim the offline reward after joining (tries up to 3 times)
     ClaimGroup = true,                   -- also try the one-time group reward once per session
+    ClaimVip = true,                     -- also claim the daily VIP XP (the CLAIM +75 VIP XP button in the Shop; needs the VIP pass)
     ReplayAutoStart = false,             -- REPLAY: Auto Play Again on when the script starts (first run only, see SaveSettings)
     ElemAutoStart = false,               -- ELEM: Auto Elemental Rush on when the script starts (first run only, per account)
     ElemUseKeys = true,                  -- ELEM: after the free wins are used, spend Elemental Keys (1 per WIN) (first run only)
@@ -1181,6 +1182,18 @@ function Claim.try(label, key, ...)
     return false
 end
 
+-- Shared.CrownTrack (the VIP track rules), loaded once in the background. returns (loaded, module)
+function Claim.track()
+    if Game.crownState == nil then
+        Game.crownState = "loading"
+        task.spawn(function()
+            Game.CrownTrack = requireGame("Shared.CrownTrack")
+            Game.crownState = "done"
+        end)
+    end
+    return Game.crownState == "done", Game.CrownTrack
+end
+
 -- one check. returns seconds to wait
 function Claim.check(isAlive)
     if Game.metaReady and not Game.Meta then
@@ -1268,11 +1281,41 @@ function Claim.check(isAlive)
         end
     end
 
+    -- the daily VIP XP (the Shop's CLAIM +75 VIP XP button), read from the game's own CrownUI / Shared.CrownTrack:
+    -- the button says CLAIM when CrownTrack.DailyAmount(crownXP, passOwn, crownClaimDay, day) is above 0 (0 = CLAIMED today,
+    -- VIP REQUIRED or MAX) and a tap sends ClaimDailyVipXP:InvokeServer(). Same test here, so the server is only called when it is ready
+    local vipSoon = false
+    if isAlive() and CONFIG.ClaimVip ~= false and os.clock() >= (Claim.blocked.vip or 0) then
+        local loaded, track = Claim.track()
+        if not loaded then
+            vipSoon = true -- the game's CrownTrack module is still loading: look again in a moment
+        else
+            local okAmount, amount = pcall(track.DailyAmount, data.crownXP, data.passOwn, data.crownClaimDay, data.day)
+            amount = okAmount and tonumber(amount) or 0
+            if amount > 0 then
+                local remote = Net.get("ClaimDailyVipXP") or ReplicatedStorage:FindFirstChild("ClaimDailyVipXP", true)
+                local result = remote and remote:IsA("RemoteFunction") and Net.invoke(remote, math.max(5, tonumber(CONFIG.ClaimTimeout) or 15))
+                if type(result) == "table" and result.ok == true then
+                    Claim.total = Claim.total + 1
+                    Claim.lastWhat, Claim.lastAt = "Daily VIP XP", os.clock()
+                    Claim.last = "Claimed Daily VIP XP (+" .. formatNumber(amount) .. ")"
+                    claimed = true
+                    Claim.blocked.vip = os.clock() + 30 -- time for the game's data to catch up
+                else
+                    Claim.blocked.vip = os.clock() + 300 -- refused or no answer: not again for 5 minutes
+                end
+            end
+        end
+    end
+
     if claimed then
         return 6 -- look again soon: one claim can unlock the next
     end
     if not (flags.daily or flags.missions or flags.milestones or flags.index) then
         Claim.last = "Nothing to claim"
+    end
+    if vipSoon then
+        return 3
     end
     return math.max(10, tonumber(CONFIG.ClaimEvery) or 30)
 end
@@ -8246,7 +8289,7 @@ if not Fps.supported then
 end
 
 section("Rewards")
-Ui.claimSwitch = switchRow("Auto claim rewards", "Daily, missions, milestones, offline")
+Ui.claimSwitch = switchRow("Auto claim rewards", "Daily, VIP XP, missions, milestones, offline")
 Ui.claimStatus = makeLabel({
     Parent = row(30),
     Size = UDim2.fromScale(1, 1),
