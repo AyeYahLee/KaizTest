@@ -1,9 +1,13 @@
--- AntiAfk + AutoSummon | BUILD 2026-12-27f | Auto Elemental Rush (one boss, own team slot) + Infinite slot kept | its settings are saved per account
+-- AntiAfk + AutoSummon | BUILD 2026-12-30c | Raid role "No Raid" (this account skips Raid, the others keep going) | Auto Story: plays the stage you pick (chapter, stage, difficulty from the game's own Shared.Story), then replays it or goes on | Auto Trade: separate Send / Accept player lists (shared by every clone) | Auto Guild Boss + Auto World Boss + one priority order for every fighting mode (see Prio)
+-- Priority when several are on: 1 World Boss, 2 Boss Rush, 3 Guild Boss, 4 Elemental Rush, 5 Raid, 6 everything else. Guild Boss and World Boss
+-- use the shared team slots and the shared settings file like every other mode. Elemental Rush and Auto Story are the per-account ones.
+-- (build 2026-12-27f: Auto Elemental Rush (one boss, own team slot) + Infinite slot kept | its settings are saved per account
 -- in this build: Modes tab > Elemental Rush (fights the ONE picked boss, uses TRY AGAIN by itself, spends keys only if you let it).
 -- Modes tab > Team slots: one dropdown per mode (Current, Slot 1-5), shared by every account exactly as the old number boxes were.
 -- The Infinite Waves slot is also kept while you sit in Infinite (see "Infinite Waves team slot, kept"); Current = never touched.
--- Only the Elemental Rush switch, boss and Elemental Team Slot are per account (AntiAfkElemRush_<UserId>.json). Every other
--- setting is saved exactly as before, in the one shared file.
+-- Only the Elemental Rush switch, boss and Elemental Team Slot (AntiAfkElemRush_<UserId>.json) and the Auto Story switch, mode,
+-- stage and difficulty (AntiAfkStory_<UserId>.json) are per account. The Story TEAM SLOT stays shared (Team slots dropdowns).
+-- Every other setting is saved exactly as before, in the one shared file.
 --[[
     Anti AFK + Auto Summon + FPS limit (standalone, mobile friendly)
     Anti AFK and Auto Summon logic taken from Noxar (Anime Pixel Legends).
@@ -73,13 +77,28 @@
       - a lost run is simply tried again (it costs no key), a boss is never paused. When nothing is left to run it leaves
         and goes back to what the account was doing (the same Resume as Boss Rush). Boss Rush goes before it, Raid and Story wait for it
 
+    GUILD BOSS / WORLD BOSS (Modes tab; marked GUILD / WORLD in the code)
+      - Guild Boss: fights the week's guild boss with Guild "bossstart" / "bossquit" until the game says no fights are left (read from a spy log)
+      - World Boss: joins every appearance (every 6 h, up for 1 h) with WorldBoss "fight". The fight's own messages were not in the log
+        (he was dead during the probe), so it recognises a fight defensively and writes AntiAfkWorldBoss_<UserId>.log for the next build
+      - both use their team slot from the shared Team slots dropdowns (Current = the team stays), save their switch in the shared file,
+        never abort a running fight, never touch a fight started by hand, and go back to the previous mode afterwards (Resume)
+      - PRIORITY (Prio): 1 World Boss, 2 Boss Rush, 3 Guild Boss, 4 Elemental Rush, 5 Raid, 6 the rest. A running fight is finished first,
+        then the higher mode goes next; lower modes stop between runs while a higher one is ready
+
     SAVED SETTINGS (needs writefile + readfile in your executor)
       - the switches, Wait for chosen mythic (and its picks), Banner, Summon tier, Pull size, Keep gems,
         Auto cook, Auto eat, the food pick and Keep in bag are written to CONFIG.SaveFile
         (in your executor's workspace folder) about 2 seconds after you change something
+      - Auto Trade's two player lists (Send to / Accept from) are not in that file either: they are one separate file for every clone,
+        AntiAfkTradeLists.json, written only when somebody edits a list (see the Trade section)
       - the one exception is Auto Elemental Rush: its switch, boss, team slot, Use keys and Keep keys are saved PER ACCOUNT in
         AntiAfkElemRush_<UserId>.json (the UserId of the account that runs the script, never the device), so clones that share
-        a workspace folder never overwrite each other's Elemental Rush settings. Everything else stays in the shared file
+        a workspace folder never overwrite each other's Elemental Rush settings
+      - Auto Story works the same way: its switch, mode (repeat / next), stage and difficulty are saved PER ACCOUNT in
+        AntiAfkStory_<UserId>.json, so every clone keeps its own stage and its own on/off. The first start of this build copies what the
+        shared file held into the account's own file once. The Story team slot is NOT in it: it stays in the shared file with the
+        other Team slots. Everything else stays in the shared file
       - the next time the script starts it reads that file back
       - once the file exists it wins over the CONFIG auto-start values; delete the file to go back to them
       - the script itself does not run after a rejoin: put it in your executor's autoexec folder
@@ -2165,24 +2184,23 @@ end
 --========================--
 -- Auto Trade             --
 --========================--
--- Trades with ONE named player only. Protocol copied from Noxar's trade module (Remotes.Trade is a
+-- Trades only with the players on two lists. Protocol copied from Noxar's trade module (Remotes.Trade is a
 -- RemoteFunction: "players", "ask", "yes", "no", "add", "remove", "ready", "cancel"; Remotes.TradeEv is the
 -- event: "request", "open", "update", "declined", "done", "closed", "failed").
---   * Auto send   : asks your target to trade, adds the items you picked, then marks the trade READY.
---   * Auto accept : accepts a request from your target (nobody else), marks READY when your side only holds
+--   * Auto send   : asks the players on the SEND list (one after the other), adds the items you picked, then marks the trade READY.
+--   * Auto accept : accepts a request only from a player on the ACCEPT list, marks READY when your side only holds
 --                   items you picked (or nothing) and something is being traded.
---   * Everybody else is ignored: no answer, no decline, no offer. The target is matched by Roblox account id
---     (looked up from the username you typed), never by display name alone.
+--   * The two lists are independent: being on one does not put a player on the other.
+--   * Everybody else is ignored: no answer, no decline, no offer. Players are matched by Roblox account id
+--     (looked up once from the username), never by display name alone.
+--   * Both lists are one shared file for every clone (AntiAfkTradeLists.json). Each clone applies them as ITSELF: its own
+--     account is never a trade partner, so a clone that is on a list just skips itself.
 --   * Offered pieces must pass the game's own rules: gear Meta.GearTradeable (Legendary+), fighters
 --     Defs.CharTradeable, eggs / items not "bound". Equipped gear (Meta.Wearer), the equipped pet, locked
 --     pieces and gear being reforged are skipped. Fighters always keep one copy.
 local Trade = {
     send = false,
     accept = false,
-    target = "",          -- the username typed in the window
-    targetId = nil,       -- its Roblox account id
-    targetName = nil,
-    targetState = "none", -- "none", "checking", "ok", "not found", "you"
     maxPerTrade = 10,     -- items per trade (a stack of eggs counts as one)
     stackAmount = 0,      -- eggs / items per trade, 0 = all of the stack
     includeWorn = false,  -- off: equipped gear / equipped pet / the last copy of a fighter are never offered
@@ -2234,68 +2252,196 @@ function Trade.selectedList()
 end
 
 ----------------------------------------------------------------------------------------------------
--- the player we trade with
+-- the players we trade with: two lists, Auto send and Auto accept, set up separately
 ----------------------------------------------------------------------------------------------------
-function Trade.setTarget(text)
-    local name = string.gsub(tostring(text or ""), "[%s@]", "")
-    Trade.target, Trade.targetId, Trade.targetName = name, nil, nil
-    Trade.targetState = name == "" and "none" or "checking"
-    if name == "" then return end
+-- Trade.lists.send   = who this account may ASK to trade (Auto send)
+-- Trade.lists.accept = whose trade requests this account may ANSWER (Auto accept)
+-- An entry is { name = "AccountName", id = 123456 }: the id is looked up once when the name is added, so a changed display name or a
+-- different spelling of the case never matters. The lists are the same on every clone (one shared file, see Trade.saveLists) but each
+-- clone uses them as THIS account: its own UserId is never a partner, so a clone that is itself on a list simply skips itself.
+Trade.lists = { send = {}, accept = {} }
+Trade.LIST_MAX = 40       -- players per list
+Trade.listNote = ""       -- the last thing the list editor has to say (added, not found, already on the list ...)
+Trade.listRev = 0         -- goes up on every change of a list, so the window knows when to redraw
+Trade.listPolledAt = 0    -- os.clock() of the last look at the shared file
+Trade.cursor = 0          -- Auto send goes round the players of its list instead of asking the first one every time
+
+function Trade.cleanName(text)
+    return (string.gsub(tostring(text or ""), "[%s@]", ""))
+end
+
+function Trade.listFind(which, id)
+    for index, entry in ipairs(Trade.lists[which] or {}) do
+        if entry.id == id then return entry, index end
+    end
+    return nil
+end
+
+-- may this account deal with that player under that list? Never for itself.
+function Trade.listAllows(which, userId)
+    userId = tonumber(userId)
+    if not userId or userId == Player.UserId then return false end
+    return Trade.listFind(which, userId) ~= nil
+end
+
+-- the players of a list that are somebody else (this account is left out)
+function Trade.listTargets(which)
+    local out = {}
+    for _, entry in ipairs(Trade.lists[which] or {}) do
+        if entry.id ~= Player.UserId then table.insert(out, entry) end
+    end
+    return out
+end
+
+-- adds a player (no duplicates: the id decides). returns true when added, or false and "full" / "duplicate"
+function Trade.listAdd(which, name, id)
+    local list = Trade.lists[which]
+    id = tonumber(id)
+    if not list or not id or id <= 0 or type(name) ~= "string" or name == "" then return false, "invalid" end
+    if Trade.listFind(which, id) then return false, "duplicate" end
+    if #list >= Trade.LIST_MAX then return false, "full" end
+    table.insert(list, { name = name, id = math.floor(id) })
+    Trade.listRev = Trade.listRev + 1
+    return true
+end
+
+function Trade.listRemove(which, id)
+    local _, index = Trade.listFind(which, id)
+    if not index then return false end
+    table.remove(Trade.lists[which], index)
+    Trade.listRev = Trade.listRev + 1
+    return true
+end
+
+function Trade.listProblem(name, problem)
+    if problem == "full" then
+        return "the list is full (" .. Trade.LIST_MAX .. " players)"
+    elseif problem == "duplicate" then
+        return tostring(name) .. " is already on the list"
+    end
+    return "could not add " .. tostring(name)
+end
+
+-- the account name and id behind what was typed: looked up in this server first, then asked from Roblox (that can take a
+-- moment, so it runs in the background). done(ok, name, id, why) is called with the answer
+function Trade.lookup(text, done)
+    local typed = Trade.cleanName(text)
+    if typed == "" then
+        done(false, nil, nil, "type a username first")
+        return
+    end
+    if #typed < 3 or #typed > 20 or string.find(typed, "[^%w_]") then
+        done(false, nil, nil, "that is not a valid Roblox username")
+        return
+    end
+    local wanted = lower(typed)
+    for _, other in ipairs(Players:GetPlayers()) do
+        if lower(other.Name) == wanted then -- the account name, not the display name
+            done(true, other.Name, other.UserId)
+            return
+        end
+    end
     task.spawn(function()
-        local wanted = lower(name)
-        local id, canonical
-        for _, other in ipairs(Players:GetPlayers()) do
-            if lower(other.Name) == wanted then -- the account name, not the display name
-                id, canonical = other.UserId, other.Name
-                break
-            end
+        local okId, id = pcall(function()
+            return Players:GetUserIdFromNameAsync(typed)
+        end)
+        if not (okId and tonumber(id)) then
+            done(false, nil, nil, typed .. ": username not found (or Roblox did not answer)")
+            return
         end
-        if not id then
-            local ok, result = pcall(function()
-                return Players:GetUserIdFromNameAsync(name)
-            end)
-            if ok and tonumber(result) then
-                id, canonical = tonumber(result), name
-            end
+        id = tonumber(id)
+        local okName, canonical = pcall(function()
+            return Players:GetNameFromUserIdAsync(id)
+        end)
+        done(true, (okName and type(canonical) == "string" and canonical ~= "") and canonical or typed, id)
+    end)
+end
+
+-- the "Add" button / Enter of a list: a username typed by hand (a player who is not in this server right now)
+function Trade.addByName(which, text)
+    if not Trade.lists[which] then return end
+    Trade.listNote = "Checking " .. Trade.cleanName(text) .. "..."
+    Trade.lookup(text, function(ok, name, id, why)
+        if not ok then
+            Trade.listNote = tostring(why)
+            return
         end
-        if Trade.target ~= name then return end -- the box changed meanwhile
-        if id == Player.UserId then
-            Trade.targetState = "you"
-        elseif id then
-            Trade.targetId, Trade.targetName, Trade.targetState = id, canonical, "ok"
+        Trade.pollLists() -- add to what the other clones saved meanwhile
+        local added, problem = Trade.listAdd(which, name, id)
+        if added then
+            Trade.listNote = name .. " added" .. (id == Player.UserId and " (this account skips itself)" or "")
+            Trade.saveLists()
         else
-            Trade.targetState = "not found"
+            Trade.listNote = Trade.listProblem(name, problem)
         end
     end)
 end
 
-function Trade.isTarget(userId)
-    return Trade.targetId ~= nil and tonumber(userId) == Trade.targetId
+-- a tap on a player of the list window: on the list -> off, off the list -> on
+function Trade.listToggle(which, name, id)
+    id = tonumber(id)
+    if not (id and Trade.lists[which]) then return end
+    Trade.pollLists() -- work on what the other clones saved meanwhile
+    if Trade.listFind(which, id) then
+        Trade.listRemove(which, id)
+        Trade.listNote = tostring(name) .. " removed"
+    else
+        local added, problem = Trade.listAdd(which, name, id)
+        if not added then
+            Trade.listNote = Trade.listProblem(name, problem)
+            return
+        end
+        Trade.listNote = tostring(name) .. " added"
+    end
+    Trade.saveLists()
 end
 
--- is the other side of this room our target?
-function Trade.partnerIsTarget(room)
-    if type(room) ~= "table" or not Trade.targetId then return false end
+-- the account id of the other side of a room (nil when it can not be told for sure)
+function Trade.partnerId(room)
+    if type(room) ~= "table" then return nil end
     local id = tonumber(room.partnerId or room.partnerUserId or room.pid)
     if id then
-        return id == Trade.targetId -- the room names the account: that decides
+        return id -- the room names the account: that decides
     end
     local partner = room.partner
-    if type(partner) ~= "string" then return false end
+    if type(partner) ~= "string" then return nil end
     local key = lower(partner)
-    if Trade.targetName and key == lower(Trade.targetName) then return true end
-    local player = Players:GetPlayerByUserId(Trade.targetId)
-    if player and (key == lower(player.Name) or key == lower(player.DisplayName)) then
-        -- a display name is not unique: only trust it when nobody else in the server has that name
-        local same = 0
-        for _, other in ipairs(Players:GetPlayers()) do
-            if lower(other.Name) == key or lower(other.DisplayName) == key then
-                same = same + 1
-            end
+    local viaDisplay, displayCount = nil, 0
+    for _, other in ipairs(Players:GetPlayers()) do
+        if lower(other.Name) == key then
+            return other.UserId -- an account name is unique
         end
-        return same == 1
+        if lower(other.DisplayName) == key then
+            viaDisplay, displayCount = other.UserId, displayCount + 1
+        end
     end
-    return false
+    if displayCount == 1 then
+        return viaDisplay -- a display name is not unique: only trusted when nobody else in the server has it
+    end
+    for _, which in ipairs({ "send", "accept" }) do -- gone from the server: an account name on a list still tells who it was
+        for _, entry in ipairs(Trade.lists[which]) do
+            if lower(entry.name) == key then return entry.id end
+        end
+    end
+    return nil
+end
+
+-- what this account may do with the other side of a room: canSend (a switch is on and the player is on the SEND list),
+-- canAccept (the same for the ACCEPT list). Both false for an unknown player and for this account itself
+function Trade.partnerRole(room)
+    local id = Trade.partnerId(room)
+    if not id or id == Player.UserId then return false, false end
+    return Trade.send and Trade.listFind("send", id) ~= nil, Trade.accept and Trade.listFind("accept", id) ~= nil
+end
+
+function Trade.partnerCanSend(room)
+    local canSend = Trade.partnerRole(room)
+    return canSend
+end
+
+function Trade.partnerAllowed(room)
+    local canSend, canAccept = Trade.partnerRole(room)
+    return canSend or canAccept
 end
 
 ----------------------------------------------------------------------------------------------------
@@ -2659,8 +2805,8 @@ end
 
 -- may the trade in the room be marked READY? returns ok, reason
 function Trade.judge(room)
-    if not Trade.partnerIsTarget(room) then
-        return false, "the other player is not your target"
+    if not Trade.partnerAllowed(room) then
+        return false, "the other player is not on your Auto send / Auto accept list"
     end
     local clean, why = Trade.cleanOffer(room)
     if not clean then
@@ -2681,8 +2827,8 @@ end
 ----------------------------------------------------------------------------------------------------
 function Trade.fill()
     local room = Trade.room
-    if not room or Trade.filling or not Trade.partnerIsTarget(room) then
-        return 0
+    if not room or Trade.filling or not Trade.partnerCanSend(room) then
+        return 0 -- only a player on the SEND list is ever given items
     end
     Trade.filling = true
     local added, fails = 0, 0
@@ -2690,7 +2836,7 @@ function Trade.fill()
         local plan = Trade.plan()
         local have = Trade.inRoom(room.you)
         for _, op in ipairs(plan.ops) do
-            if fails >= 3 or not Trade.room or not Trade.partnerIsTarget(Trade.room) then break end
+            if fails >= 3 or not Trade.room or not Trade.partnerCanSend(Trade.room) then break end
             if op.kind == "gear" or op.kind == "pet" then
                 if not have[op.kind .. ":" .. tostring(op.id)] then
                     local result = Trade.call("add", op.kind, op.id)
@@ -2746,13 +2892,14 @@ function Trade.react()
     local room = Trade.room
     if not room or Trade.reacting or room.countdown then return end
     if not (Trade.send or Trade.accept) then return end
-    if not Trade.partnerIsTarget(room) then
-        Trade.why = "the other player is not your target: ignored"
+    local canSend, canAccept = Trade.partnerRole(room)
+    if not (canSend or canAccept) then
+        Trade.why = "the other player is not on your list: ignored"
         return
     end
     Trade.reacting = true
     pcall(function()
-        if Trade.send and not Trade.offered then
+        if canSend and not Trade.offered then
             Trade.offered = true
             if Trade.fill() > 0 then
                 return -- the room update that follows decides about READY
@@ -2786,8 +2933,8 @@ end
 function Trade.event(kind, payload)
     payload = type(payload) == "table" and payload or {}
     if kind == "request" then
-        -- only the target is ever answered. Anyone else gets no reply, no decline, nothing.
-        if Trade.accept and not Trade.room and Trade.isTarget(payload.fromId) then
+        -- only a player on the ACCEPT list is ever answered (never this account itself). Anyone else gets no reply, no decline, nothing.
+        if Trade.accept and not Trade.room and Trade.listAllows("accept", payload.fromId) then
             Trade.note = "Accepting " .. tostring(payload.from)
             task.delay(0.6, function()
                 if Trade.accept and not Trade.room then
@@ -2816,13 +2963,17 @@ function Trade.event(kind, payload)
     end
 end
 
--- one look: manage the open room, or (Auto send) ask the target when there is something to offer
+-- one look: manage the open room, or (Auto send) ask a player of the send list when there is something to offer
 function Trade.step()
+    if os.clock() - Trade.listPolledAt > 5 then
+        Trade.listPolledAt = os.clock()
+        Trade.pollLists() -- another clone may have changed a list
+    end
     if not (Trade.send or Trade.accept) then return 5 end
     if Trade.room then
         Trade.react()
         local room = Trade.room
-        if room and not room.countdown and Trade.partnerIsTarget(room) and os.clock() - Trade.updatedAt > 120 then
+        if room and not room.countdown and Trade.partnerAllowed(room) and os.clock() - Trade.updatedAt > 120 then
             Trade.note = "Cancelled: nothing happened for 120 s"
             Trade.call("cancel")
             Trade.room = nil
@@ -2830,8 +2981,9 @@ function Trade.step()
         return 2
     end
     if not Trade.send then return 3 end
-    if Trade.targetState ~= "ok" or not Trade.targetId then
-        Trade.note = Trade.targetState == "checking" and "Checking the username..." or "Type your target's username first"
+    local targets = Trade.listTargets("send") -- this account is never one of them
+    if #targets == 0 then
+        Trade.note = #Trade.lists.send == 0 and "Pick who to send to first (Send to list)" or "Only this account is on the send list"
         return 4
     end
     local plan = Trade.plan()
@@ -2840,8 +2992,12 @@ function Trade.step()
         return 5
     end
     if os.clock() - Trade.askedAt < 1 then return 3 end
-    if not Players:GetPlayerByUserId(Trade.targetId) then
-        Trade.note = tostring(Trade.targetName) .. " is not in this server"
+    local here = {}
+    for _, entry in ipairs(targets) do
+        if Players:GetPlayerByUserId(entry.id) then table.insert(here, entry) end
+    end
+    if #here == 0 then
+        Trade.note = "Nobody on the send list is in this server"
         return 5
     end
     local result = Trade.call("players")
@@ -2849,23 +3005,32 @@ function Trade.step()
     if result and result.ok and type(result.list) == "table" then
         Trade.players = result.list
     end
-    for _, entry in ipairs(Trade.players) do
-        if tonumber(entry.id) == Trade.targetId or (Trade.targetName and lower(entry.name) == lower(Trade.targetName)) then
-            if entry.locked then
-                Trade.note = tostring(entry.name) .. " is region locked"
-            elseif entry.busy then
-                Trade.note = tostring(entry.name) .. " is already trading"
+    local byId, byName = {}, {}
+    for _, info in ipairs(Trade.players) do
+        if tonumber(info.id) then byId[tonumber(info.id)] = info end
+        if type(info.name) == "string" then byName[lower(info.name)] = info end
+    end
+    local blocked
+    for offset = 0, #here - 1 do -- goes round the list: the one asked last is asked last again
+        local entry = here[(Trade.cursor + offset) % #here + 1]
+        local info = byId[entry.id] or byName[lower(entry.name)]
+        if info then
+            if info.locked then
+                blocked = tostring(info.name) .. " is region locked"
+            elseif info.busy then
+                blocked = tostring(info.name) .. " is already trading"
             else
+                Trade.cursor = (Trade.cursor + offset + 1) % #here
                 Trade.askedAt = os.clock()
-                local asked = Trade.call("ask", entry.id)
+                local asked = Trade.call("ask", info.id)
                 if asked and asked.ok then
-                    Trade.note = "Asked " .. tostring(entry.name) .. " to trade"
+                    Trade.note = "Asked " .. tostring(info.name) .. " to trade"
                 end
+                return 3
             end
-            return 3
         end
     end
-    Trade.note = tostring(Trade.targetName) .. " is not in the trade list"
+    Trade.note = blocked or "Nobody on the send list is in the trade list"
     return 5
 end
 
@@ -2898,6 +3063,7 @@ end
 -- the loop and the event listener only exist while Auto send or Auto accept is on
 function Trade.sync()
     if Trade.send or Trade.accept then
+        pcall(Trade.pollLists) -- start from what the other clones saved
         pcall(Trade.attach)
         startLoop("trade-auto", function(isAlive)
             while isAlive() do
@@ -2950,8 +3116,9 @@ end
 -- and Shared.BossRush.RestLeft for the cooldown.
 -- Nothing polls the game: the Battle messages drive a rush, one slow loop only starts the next one.
 -- 0 = leave the team alone (the dropdowns call it "Current"). story / world / guild are new: Story is used by Auto Story replay,
--- world and guild are only stored for now (those modes are not in the script yet)
+-- world and guild are used by Auto World Boss and Auto Guild Boss (GUILD / WORLD, below Elemental Rush)
 local Modes = { slots = { infinite = 0, rush = 0, raid = 0, story = 0, world = 0, guild = 0 } }
+local WBoss, GBoss -- WORLD / GUILD: defined below Elemental Rush, declared here so Resume can look at them
 
 function Modes.slotMax()
     return math.max(1, math.floor(tonumber(Game.Defs and Game.Defs.TeamSlots) or 5))
@@ -3023,6 +3190,10 @@ function Resume.observe(kind, payload)
             Resume.kind = "rush"
         elseif payload.erush ~= nil then -- ELEM
             Resume.kind = "erush"
+        elseif payload.gboss ~= nil then -- GUILD
+            Resume.kind = "gboss"
+        elseif WBoss and WBoss.marks(payload) then -- WORLD
+            Resume.kind = "wboss"
         elseif payload.raid ~= nil then
             Resume.kind = "raid"
         elseif type(story) == "table" then
@@ -3035,6 +3206,10 @@ function Resume.observe(kind, payload)
             Resume.kind = "rush"
         elseif payload.erush ~= nil then -- ELEM
             Resume.kind = "erush"
+        elseif payload.gboss ~= nil then -- GUILD
+            Resume.kind = "gboss"
+        elseif WBoss and WBoss.marks(payload) then -- WORLD
+            Resume.kind = "wboss"
         elseif payload.raid ~= nil then
             Resume.kind = "raid"
         elseif type(story) == "table" then
@@ -3217,7 +3392,8 @@ function Modes.module(key, path)
 end
 
 local Raid = {
-    on = false,
+    on = false,                          -- Raid is RUNNING on this account: the switch is on AND the Role is not "No Raid"
+    want = false,                        -- the Auto Raid switch itself. This is what the shared settings file stores
     active = false, seenAt = 0,          -- a raid is running (the last time the game said so)
     bosses = { "raid_gun" },             -- picks: boss ids
     diffs = { "d1" },                    -- picks: d1 Normal, d2 Nightmare, d3 Abyss
@@ -3229,7 +3405,7 @@ Raid.diffNames = { [1] = "Normal", [2] = "Nightmare", [3] = "Abyss" }
 
 -- THIS account's part in a raid group (see the Raid groups section). Per account, never shared between clones.
 local Group = {
-    role = "solo",                -- "solo" (the plain Auto Raid), "host" or "join"
+    role = "solo",                -- "solo" (the plain Auto Raid), "host", "join", or "none" (No Raid: this account skips Raid)
     group = 1,                    -- 1 or 2
     boss = "raid_gun", diff = 1,  -- what a host opens
     size = 4,                     -- host: how many members of its group the party needs before the host starts (2 to 4)
@@ -3272,6 +3448,75 @@ local Rush = {
     last = "Auto Boss Rush is off",
     conn = nil,
 }
+
+--========================--
+-- Priority: who goes first --
+--========================--
+-- GUILD / WORLD: one small arbiter for every automation that fights, replacing the checks that used to be copied into each mode.
+--   rank 1 World Boss, 2 Boss Rush, 3 Guild Boss, 4 Elemental Rush, 5 Raid, 6 everything else (Story replay, the Infinite team keeper)
+-- A mode "claims" the account while it is switched on and either running a fight (active) or about to start one (ready).
+--   * a mode never starts a fight, and never goes on between two runs, while a higher-ranked mode claims the account
+--   * a fight that is already running is never cut short by another mode: a higher-ranked mode waits for it to end. It says it is
+--     ready first, so the lower-ranked mode does not start its NEXT run in the meantime
+--   * Raid and Story are not fights: as before, they are left when a boss mode starts and are put back afterwards (Resume)
+-- Nothing here talks to the game. It only reads the flags every mode keeps (on, active, ready, session, winding).
+local Prio = {
+    order = { "world", "rush", "guild", "elem" },
+    rank = { world = 1, rush = 2, guild = 3, elem = 4, raid = 5, other = 6 },
+    names = { world = "World Boss", rush = "Boss Rush", guild = "Guild Boss", elem = "Elemental Rush" },
+}
+
+function Prio.mode(key)
+    if key == "world" then return WBoss end
+    if key == "rush" then return Rush end
+    if key == "guild" then return GBoss end
+    return Elem
+end
+
+-- the highest-ranked mode above `key` that is running or about to run, as a name. nil = nothing is above
+function Prio.blocker(key)
+    local mine = Prio.rank[key] or 6
+    for _, other in ipairs(Prio.order) do
+        if Prio.rank[other] >= mine then break end
+        local mode = Prio.mode(other)
+        if mode and (mode.on or mode.winding) and (mode.active or mode.ready) then
+            return Prio.names[other]
+        end
+    end
+    return nil
+end
+
+-- a lower-ranked FIGHT that is in progress right now, as a name
+function Prio.fightingBelow(key)
+    local mine = Prio.rank[key] or 6
+    for index = #Prio.order, 1, -1 do
+        local other = Prio.order[index]
+        if Prio.rank[other] <= mine then break end
+        local mode = Prio.mode(other)
+        if mode and mode.active and (mode.on or mode.winding) then
+            return Prio.names[other]
+        end
+    end
+    return nil
+end
+
+-- another mode's open session (it started fights and holds the "back to where it was" snapshot), as a name
+function Prio.holder(key)
+    if key ~= "world" and WBoss and WBoss.session then return Prio.names.world end
+    if key ~= "guild" and GBoss and GBoss.session then return Prio.names.guild end
+    if key ~= "elem" and Elem and Elem.session then return Prio.names.elem end
+    return nil
+end
+
+-- true while `state` should keep waiting for that holder to step aside. After 60 s it stops waiting (a holder that never lets go)
+function Prio.yielding(state, holder)
+    if not holder then
+        state.yieldAt = nil
+        return false
+    end
+    state.yieldAt = state.yieldAt or os.clock()
+    return os.clock() - state.yieldAt < 60
+end
 
 function Rush.module()
     return Modes.module("BossRush", "Shared.BossRush")
@@ -3376,15 +3621,28 @@ function Rush.step()
         Rush.active = false -- a rush never takes 15 minutes: the end message was missed
     end
     if Resume.busy then return 2 end
-    if Elem.on and Elem.active then -- ELEM
-        Rush.last = "Waiting for Elemental Rush"
+    local fighting = Prio.fightingBelow("rush") -- GUILD / WORLD: Guild Boss and Elemental Rush finish the run they are in
+    if fighting then
+        -- cooldown over? say so now: the lower mode then stops after this run instead of starting the next one
+        local readyModule, module = Rush.module()
+        local dataNow = Data.get()
+        if readyModule and dataNow and Rush.cooldownLeft(dataNow, module) <= 0 then
+            Rush.ready = true
+        end
+        Rush.last = "Waiting for " .. fighting
+        return 3
+    end
+    local above = Prio.blocker("rush") -- World Boss goes first
+    if above then
+        Rush.last = "Waiting for " .. above
         return 3
     end
     if Resume.snap and not Resume.on then
         Resume.clear()
     end
-    if Resume.snap then
+    if Resume.snap and not Prio.holder("rush") then
         -- still owed from an earlier rush (a restart, a missed end message or a failed return): go back first
+        -- (an open Guild / World / Elemental session holds the snapshot on purpose: it is handled below)
         if os.clock() >= Resume.retryAt then
             pcall(Resume.restore)
         end
@@ -3411,6 +3669,11 @@ function Rush.step()
     if not (remote and remote:IsA("RemoteFunction")) then
         Rush.last = "No Rush remote found"
         return 30
+    end
+    local holder = Prio.holder("rush") -- GUILD / WORLD: that mode sees Rush.ready, ends its session and puts the account back first
+    if Prio.yielding(Rush, holder) then
+        Rush.last = "Waiting for " .. holder .. " to step aside"
+        return 1.5
     end
     if Resume.on and not Resume.kind and os.clock() - Rush.attachedAt < 15 then
         Rush.last = "Detecting what this account is doing"
@@ -3753,12 +4016,13 @@ function Elem.step()
     if Resume.busy then return 2 end
 
     -- Boss Rush has its own hourly cooldown and goes first
-    if Rush.on and (Rush.active or Rush.ready) and not Elem.active then
+    local above = (not Elem.active) and Prio.blocker("elem") -- GUILD / WORLD: World Boss, Boss Rush and Guild Boss go first
+    if above then
         if Elem.session then
-            Elem.endSession("Boss Rush is next")
+            Elem.endSession(above .. " is next")
             return 2
         end
-        Elem.last = "Waiting for Boss Rush"
+        Elem.last = "Waiting for " .. above
         return 3
     end
 
@@ -3809,6 +4073,11 @@ function Elem.step()
             Resume.clear()
         end
         if Resume.snap then
+            local holder = Prio.holder("elem") -- GUILD / WORLD: another mode's open session holds it on purpose
+            if holder then
+                Elem.last = "Waiting for " .. holder
+                return 3
+            end
             if os.clock() >= Resume.retryAt then
                 pcall(Resume.restore)
             end
@@ -3979,6 +4248,845 @@ end
 
 
 --========================--
+-- Auto Guild Boss        --
+--========================--
+-- GUILD: checked in a spy log of the real game (GuildWorldProbe), one fight by hand:
+--   * Remotes.Guild (RemoteFunction):
+--       ("view")       -> { ok, guild = { boss = { tries (fights LEFT), maxTries, noFights, dead, name, tier, time, ... } } }
+--       ("bossstart")  -> { ok = true, view } and the fight begins on the spot (60 game seconds)
+--       ("bossquit")   -> { ok = true, view } leaves the result screen: the account is back in Infinite
+--   * Battle "state" carries gboss = { elapsed, hp, key, limit, max } while the fight is on (the foe is the week's boss)
+--   * Battle "gbossend" { damage, best, total, fell, result = "time", tries (fights LEFT after this one), maxTries, fightGems, gtok, gxp }
+--     ends a fight. The rewards (gems, guild tokens, guild xp) come with every fight
+-- The cycle used is the one seen in the log: bossstart -> gbossend -> bossquit -> bossstart ...
+-- NOT in the log: the result window's AGAIN button (probably "bossstart" again) and the daily boss reward claim. Neither is used.
+-- The team: Modes.slots.guild (the same shared dropdown as every other mode; Current = the team stays as it is).
+-- A fight started by hand is never touched: this only waits for it. Priority: see Prio (3rd, after World Boss and Boss Rush).
+GBoss = {
+    on = false,
+    active = false, activeAt = 0,  -- a Guild Boss fight is on right now
+    over = false, endedAt = 0,     -- a fight ended and its result screen has not been left yet
+    session = false,               -- this script started fights and has not handed the account back yet
+    winding = false,               -- switched off in the middle of a fight
+    closing = false,               -- the result screen is being left right now
+    ready = false,                 -- there is a fight to do and nothing is above it: lower modes step aside
+    tries = nil, maxTries = nil,   -- fights left, from the game
+    triesAt = 0, checkAt = 0,      -- when the game was asked last / when to ask again (only while no fights are left)
+    why = nil,                     -- why no fights are left, when the game says
+    bossName = nil, tier = nil,
+    waitUntil = 0, fails = 0, yieldAt = nil, attachedAt = 0,
+    runs = 0, done = 0, damage = 0, gems = 0, tokens = 0,
+    conn = nil,
+    last = "Auto Guild Boss is off",
+}
+
+function GBoss.attach()
+    if GBoss.conn then return end
+    local remote = Net.get("Battle")
+    if not (remote and remote:IsA("RemoteEvent")) then return end
+    GBoss.conn = connect(remote.OnClientEvent, function(kind, payload)
+        if type(payload) ~= "table" then return end
+        if kind == "state" or kind == "wave" then
+            Resume.observe(kind, payload) -- what the account is doing, so "Detecting" ends within a wave or two
+        end
+        if kind == "state" then
+            if payload.gboss ~= nil then
+                -- a state right after the end message is the same fight, not a new one
+                if not (GBoss.over and os.clock() - GBoss.endedAt < 2) then
+                    if not GBoss.active then
+                        GBoss.active, GBoss.activeAt = true, os.clock()
+                    end
+                    GBoss.over = false
+                end
+            elseif GBoss.active and os.clock() - GBoss.activeAt > 3 then
+                GBoss.active = false -- another battle: the fight is over
+            end
+        elseif kind == "gbossend" then
+            task.spawn(GBoss.finish, payload)
+        end
+    end)
+end
+
+function GBoss.detach()
+    disconnect(GBoss.conn)
+    GBoss.conn = nil
+end
+
+-- leaves the result screen (the game's own BossBack call). The account is back in Infinite afterwards
+function GBoss.leave()
+    local remote = Net.get("Guild")
+    if remote and remote:IsA("RemoteFunction") then
+        Net.invoke(remote, 8, "bossquit")
+    end
+    GBoss.over = false
+    GBoss.active = false
+end
+
+-- a fight is over (the game's gbossend message). Fights this script started are closed right away; a fight started by hand is left alone
+function GBoss.finish(info)
+    GBoss.active, GBoss.over, GBoss.endedAt = false, true, os.clock()
+    local left = tonumber(info.tries)
+    if left then GBoss.tries = math.max(0, math.floor(left)) end
+    if tonumber(info.maxTries) then GBoss.maxTries = tonumber(info.maxTries) end
+    if not GBoss.session then return end
+    GBoss.done = GBoss.done + 1
+    GBoss.damage = GBoss.damage + (tonumber(info.damage) or 0)
+    GBoss.gems = GBoss.gems + (tonumber(info.fightGems) or 0)
+    GBoss.tokens = GBoss.tokens + (tonumber(info.gtok) or 0)
+    GBoss.last = string.format("Fight over: %s damage, %s fights left", formatNumber(tonumber(info.damage) or 0),
+        GBoss.tries and tostring(GBoss.tries) or "?")
+    GBoss.closing = true
+    pcall(function()
+        task.wait(0.8) -- let the result settle
+        GBoss.leave()
+    end)
+    GBoss.over = false
+    GBoss.closing = false -- always reset, whatever happened above
+    GBoss.waitUntil = os.clock() + 1.5
+end
+
+-- asks the game how many fights are left. true = it answered
+function GBoss.refresh(remote)
+    local result, message = Net.invoke(remote, 10, "view")
+    local guild = result and result.ok == true and type(result.guild) == "table" and result.guild or nil
+    local boss = guild and type(guild.boss) == "table" and guild.boss or nil
+    if not boss then
+        GBoss.last = "Guild Boss: " .. tostring((result and result.msg) or message or "the guild did not answer")
+        return false
+    end
+    GBoss.tries = math.max(0, math.floor(tonumber(boss.tries) or 0))
+    GBoss.maxTries = tonumber(boss.maxTries) or GBoss.maxTries
+    GBoss.bossName = tostring(boss.name or "the boss")
+    GBoss.tier = tonumber(boss.tier)
+    GBoss.why = nil
+    if boss.noFights == true then
+        GBoss.tries, GBoss.why = 0, "no fights allowed right now"
+    elseif boss.dead == true then
+        GBoss.tries, GBoss.why = 0, "the boss is down"
+    end
+    GBoss.triesAt = os.clock()
+    return true
+end
+
+-- out of Guild Boss for now (nothing left, a higher mode is next, or the switch went off): put this account back where it was
+function GBoss.endSession(reason)
+    if not GBoss.session then return end
+    GBoss.session = false
+    Resume.busy = true
+    local ok, err = pcall(function()
+        task.wait(0.5)
+        if GBoss.over then
+            GBoss.leave()
+            task.wait(0.5)
+        end
+        GBoss.active = false
+        if Resume.on and Resume.snap then
+            pcall(Resume.restore) -- this account's own previous mode and team
+            GBoss.last = reason .. ". " .. Resume.last
+        else
+            Modes.useSlot(Modes.slots.infinite)
+            GBoss.last = reason .. ". Back in Infinite"
+        end
+    end)
+    Resume.busy = false -- always reset, so no other mode is ever left waiting for it
+    if not ok then GBoss.last = "Error while handing the account back: " .. tostring(err) end
+end
+
+-- the one slow loop. returns the seconds to sleep
+function GBoss.step()
+    if Resume.busy or GBoss.closing then return 2 end
+
+    if GBoss.active then
+        if os.clock() - GBoss.activeAt < 240 then return 1.5 end
+        GBoss.active, GBoss.over, GBoss.endedAt = false, true, os.clock() -- a fight is 60 game seconds: the end message was missed
+        GBoss.last = "The end of the fight was missed, closing it"
+    end
+    if GBoss.over then
+        -- a result screen is open. Ours is closed at once; one left by hand gets 20 s first
+        if GBoss.session or os.clock() - GBoss.endedAt > 20 then
+            GBoss.leave()
+            GBoss.waitUntil = os.clock() + 1.5
+        end
+        return 1.5
+    end
+    if os.clock() < GBoss.waitUntil then return 1.5 end
+
+    local data = Data.get()
+    if not data then
+        GBoss.last = "Waiting for your account data"
+        return 5
+    end
+    if type(data.guild) ~= "string" or data.guild == "" then
+        GBoss.ready = false
+        if GBoss.session then
+            GBoss.endSession("No guild")
+            return 2
+        end
+        GBoss.last = "You are not in a guild"
+        return 30
+    end
+    local remote = Net.get("Guild")
+    if not (remote and remote:IsA("RemoteFunction")) then
+        GBoss.ready = false
+        GBoss.last = "No Guild remote found"
+        return 30
+    end
+
+    -- fights left: the game's own number. While there are some it is kept from the end messages, no extra calls
+    if GBoss.tries == nil or (GBoss.tries <= 0 and os.clock() >= GBoss.checkAt) then
+        if not GBoss.refresh(remote) then
+            GBoss.ready = false
+            GBoss.checkAt = os.clock() + 60
+            return 15
+        end
+        if GBoss.tries <= 0 then
+            GBoss.checkAt = os.clock() + 300
+        end
+    end
+    if (GBoss.tries or 0) <= 0 then
+        GBoss.ready = false
+        if GBoss.session then
+            GBoss.endSession("No Guild Boss fights left")
+            return 2
+        end
+        GBoss.last = "No fights left" .. (GBoss.why and (" (" .. GBoss.why .. ")") or "")
+            .. ", looking again in " .. formatTime(math.max(0, GBoss.checkAt - os.clock()))
+        return math.clamp(GBoss.checkAt - os.clock(), 5, 60)
+    end
+
+    -- a fight is waiting. Higher modes go first; a lower fight in progress is waited for (ready stays on, so it does not start another)
+    GBoss.ready = true
+    local above = Prio.blocker("guild")
+    if above then
+        GBoss.ready = false
+        if GBoss.session then
+            GBoss.endSession(above .. " is next")
+            return 2
+        end
+        GBoss.last = "Waiting for " .. above
+        return 3
+    end
+    local fighting = Prio.fightingBelow("guild")
+    if fighting then
+        GBoss.last = "Waiting for " .. fighting .. " to finish its run"
+        return 3
+    end
+    local holder = Prio.holder("guild")
+    if Prio.yielding(GBoss, holder) then
+        GBoss.last = "Waiting for " .. holder .. " to step aside" -- its own loop sees GBoss.ready, leaves and puts the account back
+        return 1.5
+    end
+
+    -- coming from Infinite, Story or a raid (the same steps as Boss Rush)
+    local captured = false
+    if not GBoss.session then
+        if Resume.on and not Resume.kind and os.clock() - GBoss.attachedAt < 15 then
+            GBoss.last = "Detecting what this account is doing"
+            return 2
+        end
+        if Resume.snap and not Resume.on then
+            Resume.clear()
+        end
+        if Resume.snap then
+            -- still owed from an earlier session (a restart or a failed return): go back first
+            if os.clock() >= Resume.retryAt then
+                pcall(Resume.restore)
+            end
+            return 3
+        end
+        local snap = Resume.on and Resume.capture() or nil
+        captured = snap ~= nil
+        if Raid.on and (Raid.active or Group.party) then
+            GBoss.last = "Leaving the raid for the Guild Boss"
+            Raid.leave()
+            task.wait(1.5)
+        end
+        if snap and snap.kind == "story" then
+            Resume.leaveStory()
+        end
+    end
+
+    if not Modes.useSlot(Modes.slots.guild) then -- 0 = Current: nothing happens
+        GBoss.fails = GBoss.fails + 1
+        GBoss.last = string.format("Team slot %d could not be equipped (is it empty?)", Modes.slots.guild)
+        GBoss.waitUntil = os.clock() + (GBoss.fails >= 3 and 60 or 20)
+        if captured and Resume.snap then
+            pcall(Resume.restore)
+        end
+        return 3
+    end
+
+    local result, message = Net.invoke(remote, 10, "bossstart")
+    local started = result and result.ok == true
+    if not started then
+        task.wait(1.5)
+        started = GBoss.active -- the game's own "state" message says it started anyway
+    end
+    if started then
+        if not GBoss.active then
+            GBoss.active, GBoss.activeAt = true, os.clock()
+        end
+        GBoss.over, GBoss.session, GBoss.fails = false, true, 0
+        GBoss.runs = GBoss.runs + 1
+        GBoss.tries = math.max(0, GBoss.tries - 1) -- the end message gives the game's own number
+        GBoss.last = string.format("Fighting %s", tostring(GBoss.bossName or "the Guild Boss"))
+        return 1.5
+    end
+
+    GBoss.fails = GBoss.fails + 1
+    GBoss.last = "Guild Boss: " .. tostring((result and result.msg) or message or "refused")
+    GBoss.tries = nil -- ask the game how many fights are left before the next try
+    GBoss.waitUntil = os.clock() + (GBoss.fails >= 3 and 60 or 20)
+    if captured and Resume.snap then
+        pcall(Resume.restore) -- nothing changed in the end: put the account back where it was
+    end
+    return 3
+end
+
+-- switched off in the middle of a fight: it is never abandoned. Wait until it has ended (its result screen is closed by GBoss.finish),
+-- then put this account back where it was. Switching on again cancels this
+function GBoss.windDown()
+    startLoop("gboss-stop", function(isAlive)
+        local untilAt = os.clock() + 400
+        while isAlive() and not GBoss.on and GBoss.session and os.clock() < untilAt do
+            if not GBoss.active and not GBoss.closing then
+                GBoss.endSession("Switched off")
+                break
+            end
+            sleep(2, isAlive)
+        end
+        if not GBoss.on then
+            GBoss.winding = false
+            GBoss.detach()
+        end
+    end)
+end
+
+function GBoss.setOn(on)
+    on = on and true or false
+    if GBoss.on == on then return end
+    GBoss.on = on
+    stopLoop("gboss")
+    stopLoop("gboss-stop")
+    if not on then
+        GBoss.ready = false
+        GBoss.last = "Auto Guild Boss is off"
+        if GBoss.session then
+            GBoss.winding = true
+            GBoss.windDown() -- keeps the listener until the fight is over
+        else
+            GBoss.detach()
+        end
+        return
+    end
+    GBoss.winding = false
+    GBoss.last = "Auto Guild Boss is on"
+    GBoss.attachedAt = os.clock()
+    GBoss.waitUntil, GBoss.fails, GBoss.yieldAt = 0, 0, nil
+    GBoss.tries = nil -- ask the game
+    pcall(GBoss.attach)
+    startLoop("gboss", function(isAlive)
+        while isAlive() and GBoss.on do
+            local ok, pause = pcall(GBoss.step)
+            if not ok then
+                GBoss.last = "Error: " .. tostring(pause)
+                pause = 10
+            end
+            sleep(tonumber(pause) or 5, isAlive)
+        end
+    end)
+end
+
+function GBoss.statusText()
+    local text = string.format("%s  |  fights: %d, damage: %s", GBoss.last, GBoss.done, formatNumber(GBoss.damage))
+    if GBoss.tries then
+        text = text .. string.format("  |  left: %d%s", GBoss.tries, GBoss.maxTries and (" of " .. formatNumber(GBoss.maxTries)) or "")
+    end
+    if GBoss.done > 0 then
+        text = text .. string.format("\nEarned: %s gems, %s guild tokens", formatNumber(GBoss.gems), formatNumber(GBoss.tokens))
+    end
+    return text
+end
+
+--========================--
+-- Auto World Boss        --
+--========================--
+-- WORLD: what is known, from the probe log and the game's own decompiled World Boss window / Shared.WorldBoss:
+--   * a timed event for every server: he appears every 6 hours and stays up for 1 hour (Shared.WorldBoss: Every 21600, Stay 3600).
+--     A fight lasts at most Limit = 300 s, and his hits double every 10 s, so a fight always ends by itself
+--   * Remotes.WorldBoss (RemoteFunction):
+--       ("view")   -> { ok, up, dead, hp, max, mine (your damage), leavesIn, nextIn, e, top = {...} }
+--       ("fight")  -> { ok } and the fight starts (the window sends exactly this and then closes itself)
+--   * loot bags by YOUR damage (500K, 5M, 25M, 100M, 250M) plus extra bags for the top 10
+-- NOT seen (the boss was dead during the probe run, so no fight was recorded): the Battle messages of the fight, its end message,
+-- how the account leaves the fight, and how many fights are allowed. So this part is built to cope with not knowing:
+--   * a fight is recognised by a World-Boss-looking marker in the Battle "state" message (a key like wb / wboss, a foe called wb_*,
+--     or, for our own fight only, the first top-level key the script has never seen in a state). What it learned is written to the log
+--   * it ends on the game's own end message (a Battle message with wb / world and end / over / result in its name), on the next
+--     ordinary battle state, or after 330 s at the latest
+--   * leaving: waits 12 s for the game to do it, then sends the game's own Resync, then tries WorldBoss "leave" and "quit" once
+--   * the game refusing a fight stops it for that boss (3 refusals), and "Fights per boss" caps it (0 = until the game refuses)
+--   * every step and every unknown Battle message of a fight goes to AntiAfkWorldBoss_<UserId>.log, so the next build can use the real
+--     names. It is a log only: no setting is stored in it
+-- The team: Modes.slots.world (the same shared dropdown as every other mode). Priority: first (see Prio), nothing interrupts a fight
+-- that is running, and it never touches a fight started by hand.
+WBoss = {
+    on = false,
+    active = false, startedAt = 0, arming = false, armedAt = 0, -- a fight is on right now / is being asked for
+    over = false, overAt = 0, exitStage = 0, leftAt = 0,         -- a fight ended and the account is not known to be out of it yet
+    session = false, winding = false, closing = false, ready = false,
+    marker = nil, markerSeen = false,  -- how THIS fight showed itself in the Battle messages
+    cap = 3,                           -- fights per boss (0 = until the game refuses). Saved in the shared file
+    windowNo = 0, windowFights = 0, doneWindow = nil, wasUp = nil, -- one appearance of the boss = one window
+    up = false, dead = false, mine = nil, nextIn = nil, leavesIn = nil,
+    checkAt = 0, waitUntil = 0, fails = 0, yieldAt = nil, attachedAt = 0,
+    maxFight = 330,
+    runs = 0,
+    conn = nil,
+    lines = {}, noted = {},
+    file = "AntiAfkWorldBoss_" .. tostring(Player.UserId) .. ".log",
+    fileOk = typeof(writefile) == "function",
+    last = "Auto World Boss is off",
+}
+-- the top-level keys of an ordinary Battle "state" (Infinite, Story, raids, rushes and the Guild Boss), seen in the spy logs
+WBoss.known = {
+    best = true, boss = true, bossKey = true, foes = true, pet = true, speed = true, state = true, team = true,
+    teamUps = true, wave = true, story = true, rush = true, erush = true, raid = true, gboss = true,
+}
+WBoss.keys = { wb = true, wboss = true, worldboss = true, wbboss = true }
+-- Battle messages that are only combat noise: not worth a line in the log
+WBoss.noise = {
+    hit = true, attack = true, st = true, ptext = true, bstats = true, counter = true, mend = true, special = true, energy = true,
+    gearcd = true, gearab = true, glacierchain = true, proc = true, pet = true, chatmsg = true, miss = true, die = true, heal = true,
+    bond = true, cxp = true, xp = true, crestToken = true, maskStack = true, cleared = true, ingr = true, scrolls = true, stones = true,
+}
+
+function WBoss.dump(value, depth)
+    depth = depth or 0
+    if type(value) ~= "table" then return tostring(value) end
+    if depth >= 2 then return "{...}" end
+    local parts, count = {}, 0
+    for key, item in pairs(value) do
+        count = count + 1
+        if count > 14 then
+            parts[#parts + 1] = "..."
+            break
+        end
+        parts[#parts + 1] = tostring(key) .. "=" .. WBoss.dump(item, depth + 1)
+    end
+    return "{" .. table.concat(parts, ", ") .. "}"
+end
+
+function WBoss.log(text)
+    local lines = WBoss.lines
+    lines[#lines + 1] = os.date("%H:%M:%S") .. "  " .. string.sub(tostring(text), 1, 500)
+    if #lines > 120 then table.remove(lines, 1) end
+    if WBoss.fileOk then
+        pcall(writefile, WBoss.file, table.concat(lines, "\n"))
+    end
+end
+
+function WBoss.bossKey()
+    local module = Game.WorldBoss
+    return type(module) == "table" and type(module.Key) == "string" and module.Key or "wb_devil"
+end
+
+-- true when this Battle payload looks like a World Boss fight
+function WBoss.marks(payload)
+    if not (WBoss.on or WBoss.winding) or type(payload) ~= "table" then return false end
+    for key in pairs(payload) do
+        if type(key) == "string" and (WBoss.keys[string.lower(key)] or key == WBoss.marker) then
+            return true
+        end
+    end
+    local wanted = WBoss.bossKey()
+    local function isBoss(name)
+        return type(name) == "string" and (name == wanted or string.sub(name, 1, 3) == "wb_")
+    end
+    if isBoss(payload.bossKey) then return true end
+    if type(payload.foes) == "table" then
+        for _, foe in pairs(payload.foes) do
+            if type(foe) == "table" and isBoss(foe.key) then return true end
+        end
+    end
+    return false
+end
+
+-- the first "state" of our own fight: a top-level key that no ordinary battle has
+function WBoss.learn(payload)
+    for key in pairs(payload) do
+        if type(key) == "string" and not WBoss.known[key] then
+            WBoss.marker = key
+            return true
+        end
+    end
+    return false
+end
+
+-- the game's own end message, whatever it is called
+function WBoss.endKind(kind)
+    local name = string.lower(tostring(kind))
+    local world = string.find(name, "wb", 1, true) or string.find(name, "world", 1, true)
+    return world and (string.find(name, "end", 1, true) or string.find(name, "over", 1, true)
+        or string.find(name, "result", 1, true) or string.find(name, "fell", 1, true)) or false
+end
+
+function WBoss.markEnd(reason)
+    if not WBoss.active then return end
+    WBoss.active, WBoss.over, WBoss.overAt, WBoss.exitStage = false, true, os.clock(), 0
+    WBoss.arming = false
+    WBoss.checkAt = 0 -- look at the boss again before anything else
+    WBoss.log("fight ended: " .. tostring(reason) .. (WBoss.markerSeen and (" (marker " .. tostring(WBoss.marker or "bossKey/foe") .. ")") or " (no marker was seen)"))
+end
+
+function WBoss.attach()
+    if WBoss.conn then return end
+    local remote = Net.get("Battle")
+    if not (remote and remote:IsA("RemoteEvent")) then return end
+    WBoss.conn = connect(remote.OnClientEvent, function(kind, payload)
+        if type(payload) ~= "table" then return end
+        if kind == "state" or kind == "wave" then
+            Resume.observe(kind, payload)
+            local ours = WBoss.active or WBoss.arming
+            local marked = WBoss.marks(payload)
+            if not marked and ours and not WBoss.markerSeen and kind == "state"
+                and os.clock() - math.max(WBoss.armedAt, WBoss.startedAt) < 20 then
+                if WBoss.learn(payload) then
+                    marked = true
+                    WBoss.log("learned the marker from the first state of the fight: " .. tostring(WBoss.marker))
+                end
+            end
+            if marked then
+                if not WBoss.active and not (WBoss.over and os.clock() - WBoss.overAt < 2) then
+                    WBoss.active, WBoss.startedAt = true, os.clock() -- ours (the call has not come back yet) or one started by hand
+                    WBoss.over = false
+                end
+                WBoss.markerSeen = true
+            elseif WBoss.active and WBoss.markerSeen and os.clock() - WBoss.startedAt > 3 then
+                -- an ordinary battle after a marked one: the fight is over and the game took the account out of it
+                WBoss.active = false
+                WBoss.over = false
+                WBoss.leftAt = os.clock()
+                WBoss.checkAt = 0
+                WBoss.log("fight ended: the game moved the account to another battle (" .. kind .. ")")
+            elseif WBoss.over then
+                WBoss.leftAt = os.clock() -- the account is in an ordinary battle again
+            end
+        else
+            if (WBoss.active or WBoss.over) and not WBoss.noise[kind] then
+                local key = tostring(kind)
+                if not WBoss.noted[key] then
+                    WBoss.noted[key] = true
+                    WBoss.log("Battle " .. key .. " | " .. string.sub(WBoss.dump(payload), 1, 300))
+                end
+            end
+            if WBoss.active and WBoss.endKind(kind) then
+                WBoss.markEnd("the game sent " .. tostring(kind))
+            end
+        end
+    end)
+end
+
+function WBoss.detach()
+    disconnect(WBoss.conn)
+    WBoss.conn = nil
+end
+
+-- asks the game where the boss is. true = it answered
+function WBoss.refresh(remote)
+    local result, message = Net.invoke(remote, 10, "view")
+    if not (result and result.ok == true) then
+        WBoss.last = "World Boss: " .. tostring((result and result.msg) or message or "no answer")
+        WBoss.checkAt = os.clock() + 30
+        return false
+    end
+    local up = result.up == true
+    WBoss.up, WBoss.dead = up, result.dead == true
+    WBoss.mine = tonumber(result.mine)
+    WBoss.nextIn, WBoss.leavesIn = tonumber(result.nextIn), tonumber(result.leavesIn)
+    if up and not WBoss.wasUp then
+        WBoss.windowNo = WBoss.windowNo + 1 -- he just appeared: a fresh boss, fresh counts
+        WBoss.windowFights, WBoss.fails, WBoss.doneWindow = 0, 0, nil
+        WBoss.log("boss window " .. WBoss.windowNo .. " | view " .. WBoss.dump({
+            up = result.up, dead = result.dead, hp = result.hp, max = result.max, mine = result.mine,
+            leavesIn = result.leavesIn, nextIn = result.nextIn, e = result.e,
+        }))
+    end
+    WBoss.wasUp = up
+    local now = os.clock()
+    if up and not WBoss.dead then
+        WBoss.checkAt = now + 30
+    elseif up then
+        WBoss.checkAt = now + math.clamp(WBoss.leavesIn or 60, 5, 120)
+    else
+        WBoss.checkAt = now + math.clamp(WBoss.nextIn or 120, 5, 300)
+    end
+    return true
+end
+
+-- out of World Boss for now: put this account back where it was
+function WBoss.endSession(reason)
+    if not WBoss.session then return end
+    WBoss.session = false
+    Resume.busy = true
+    local ok, err = pcall(function()
+        task.wait(0.5)
+        WBoss.active, WBoss.over = false, false
+        if Resume.on and Resume.snap then
+            pcall(Resume.restore) -- this account's own previous mode and team
+            WBoss.last = reason .. ". " .. Resume.last
+        else
+            Modes.useSlot(Modes.slots.infinite)
+            WBoss.last = reason .. ". Back in Infinite"
+        end
+    end)
+    Resume.busy = false -- always reset, so no other mode is ever left waiting for it
+    if not ok then WBoss.last = "Error while handing the account back: " .. tostring(err) end
+end
+
+-- a fight of ours ended and the game has not moved the account on yet. returns the seconds to sleep
+function WBoss.exit()
+    if WBoss.leftAt > WBoss.overAt then
+        WBoss.over = false
+        WBoss.waitUntil = os.clock() + 2
+        WBoss.last = "Fight over, back in the normal battle"
+        return 1
+    end
+    local since = os.clock() - WBoss.overAt
+    if WBoss.exitStage == 0 then
+        if since < 12 then return 2 end
+        WBoss.exitStage = 1
+        local remote = Net.get("Resync")
+        if remote and remote:IsA("RemoteEvent") then
+            pcall(remote.FireServer, remote) -- the game's own "send me the state again" message
+        end
+        WBoss.log("exit: Resync sent, the game had not moved the account on after " .. string.format("%.0f", since) .. " s")
+        return 6
+    elseif WBoss.exitStage == 1 then
+        WBoss.exitStage = 2
+        local remote = Net.get("WorldBoss")
+        if remote and remote:IsA("RemoteFunction") then
+            for _, verb in ipairs({ "leave", "quit" }) do
+                local result, message = Net.invoke(remote, 8, verb)
+                WBoss.log("exit: WorldBoss(" .. verb .. ") -> " .. WBoss.dump(result or message))
+                if result and result.ok == true then break end
+            end
+        end
+        return 6
+    end
+    WBoss.over = false
+    WBoss.waitUntil = os.clock() + 4
+    WBoss.last = "Fight over (the way out is not known yet, see the log file)"
+    return 2
+end
+
+-- the one slow loop. returns the seconds to sleep
+function WBoss.step()
+    if Resume.busy or WBoss.closing then return 2 end
+
+    if WBoss.active then
+        if os.clock() - WBoss.startedAt < WBoss.maxFight then return 1.5 end
+        WBoss.markEnd("no end message within " .. WBoss.maxFight .. " s")
+    end
+    if WBoss.over then
+        if WBoss.session then return WBoss.exit() end
+        WBoss.over = false -- a fight started by hand: its screen is yours
+    end
+    if os.clock() < WBoss.waitUntil then return 1.5 end
+
+    local data = Data.get()
+    if not data then
+        WBoss.last = "Waiting for your account data"
+        return 5
+    end
+    local remote = Net.get("WorldBoss")
+    if not (remote and remote:IsA("RemoteFunction")) then
+        WBoss.ready = false
+        WBoss.last = "No WorldBoss remote found"
+        return 30
+    end
+    pcall(Modes.module, "WorldBoss", "Shared.WorldBoss") -- only for the boss key, loaded in the background
+
+    if os.clock() >= WBoss.checkAt then
+        if not WBoss.refresh(remote) then
+            WBoss.ready = false
+            return 10
+        end
+    end
+    local now = os.clock()
+    if not WBoss.up or WBoss.dead then
+        WBoss.ready = false
+        if WBoss.session then
+            WBoss.endSession(WBoss.dead and "The World Boss fell" or "The World Boss left")
+            return 2
+        end
+        WBoss.last = (WBoss.dead and "Defeated" or "Not here") .. (WBoss.nextIn and (", next one in " .. formatTime(WBoss.nextIn)) or "")
+        return math.clamp(WBoss.checkAt - now, 2, 30)
+    end
+
+    -- he is here
+    if (WBoss.cap > 0 and WBoss.windowFights >= WBoss.cap) or WBoss.doneWindow == WBoss.windowNo then
+        WBoss.ready = false
+        if WBoss.session then
+            WBoss.endSession("Done with this boss")
+            return 2
+        end
+        WBoss.last = string.format("Done with this boss (%d fights)%s", WBoss.windowFights,
+            WBoss.leavesIn and (", he leaves in " .. formatTime(WBoss.leavesIn)) or "")
+        return math.clamp(WBoss.checkAt - now, 5, 30)
+    end
+
+    -- nothing is above World Boss. A lower fight in progress is waited for (ready stays on, so it does not start another run)
+    WBoss.ready = true
+    local fighting = Prio.fightingBelow("world")
+    if fighting then
+        WBoss.last = "Waiting for " .. fighting .. " to finish its run"
+        return 2
+    end
+    local holder = Prio.holder("world")
+    if Prio.yielding(WBoss, holder) then
+        WBoss.last = "Waiting for " .. holder .. " to step aside"
+        return 1.5
+    end
+
+    local captured = false
+    if not WBoss.session then
+        if Resume.on and not Resume.kind and os.clock() - WBoss.attachedAt < 15 then
+            WBoss.last = "Detecting what this account is doing"
+            return 2
+        end
+        if Resume.snap and not Resume.on then
+            Resume.clear()
+        end
+        if Resume.snap then
+            if os.clock() >= Resume.retryAt then
+                pcall(Resume.restore)
+            end
+            return 3
+        end
+        local snap = Resume.on and Resume.capture() or nil
+        captured = snap ~= nil
+        if Raid.on and (Raid.active or Group.party) then
+            WBoss.last = "Leaving the raid for the World Boss"
+            Raid.leave()
+            task.wait(1.5)
+        end
+        if snap and snap.kind == "story" then
+            Resume.leaveStory()
+        end
+    end
+
+    if not Modes.useSlot(Modes.slots.world) then -- 0 = Current: nothing happens
+        WBoss.fails = WBoss.fails + 1
+        WBoss.last = string.format("Team slot %d could not be equipped (is it empty?)", Modes.slots.world)
+        WBoss.waitUntil = os.clock() + (WBoss.fails >= 3 and 60 or 20)
+        if captured and Resume.snap then
+            pcall(Resume.restore)
+        end
+        return 3
+    end
+
+    WBoss.arming, WBoss.armedAt, WBoss.markerSeen, WBoss.marker = true, os.clock(), false, nil
+    WBoss.noted = {}
+    local result, message = Net.invoke(remote, 10, "fight")
+    WBoss.log("fight -> " .. WBoss.dump(result or message))
+    local started = result and result.ok == true
+    if not started then
+        task.wait(1.5)
+        started = WBoss.active -- the game's own message says a fight started anyway
+    end
+    WBoss.arming = false
+    if started then
+        if not WBoss.active then
+            WBoss.active, WBoss.startedAt = true, os.clock()
+        end
+        WBoss.over, WBoss.session, WBoss.fails = false, true, 0
+        WBoss.runs, WBoss.windowFights = WBoss.runs + 1, WBoss.windowFights + 1
+        WBoss.checkAt = math.huge -- no look at the boss while the fight runs
+        WBoss.last = string.format("Fighting the World Boss (fight %d of this boss)", WBoss.windowFights)
+        return 1.5
+    end
+
+    WBoss.fails = WBoss.fails + 1
+    WBoss.last = "World Boss: " .. tostring((result and result.msg) or message or "refused")
+    if WBoss.fails >= 3 then
+        WBoss.doneWindow = WBoss.windowNo -- the game keeps refusing: leave this boss alone
+    end
+    WBoss.waitUntil = os.clock() + (WBoss.fails >= 2 and 30 or 10)
+    if captured and Resume.snap then
+        pcall(Resume.restore)
+    end
+    return 3
+end
+
+-- switched off in the middle of a fight: it is never abandoned. Wait until it has ended and the account is out of it,
+-- then put this account back where it was. Switching on again cancels this
+function WBoss.windDown()
+    startLoop("wboss-stop", function(isAlive)
+        local untilAt = os.clock() + 600
+        while isAlive() and not WBoss.on and WBoss.session and os.clock() < untilAt do
+            if WBoss.over then
+                WBoss.exit()
+            end
+            if not WBoss.active and not WBoss.over then
+                WBoss.endSession("Switched off")
+                break
+            end
+            sleep(2, isAlive)
+        end
+        if not WBoss.on then
+            WBoss.winding = false
+            WBoss.detach()
+        end
+    end)
+end
+
+function WBoss.setOn(on)
+    on = on and true or false
+    if WBoss.on == on then return end
+    WBoss.on = on
+    stopLoop("wboss")
+    stopLoop("wboss-stop")
+    if not on then
+        WBoss.ready = false
+        WBoss.last = "Auto World Boss is off"
+        if WBoss.session then
+            WBoss.winding = true
+            WBoss.windDown() -- keeps the listener until the fight is over
+        else
+            WBoss.detach()
+        end
+        return
+    end
+    WBoss.winding = false
+    WBoss.last = "Auto World Boss is on"
+    WBoss.attachedAt = os.clock()
+    WBoss.waitUntil, WBoss.fails, WBoss.yieldAt, WBoss.checkAt = 0, 0, nil, 0
+    pcall(WBoss.attach)
+    startLoop("wboss", function(isAlive)
+        while isAlive() and WBoss.on do
+            local ok, pause = pcall(WBoss.step)
+            if not ok then
+                WBoss.last = "Error: " .. tostring(pause)
+                pause = 10
+            end
+            sleep(tonumber(pause) or 5, isAlive)
+        end
+    end)
+end
+
+function WBoss.statusText()
+    local text = string.format("%s  |  fights: %d", WBoss.last, WBoss.runs)
+    if WBoss.mine then
+        text = text .. "  |  your damage: " .. formatNumber(WBoss.mine)
+    end
+    if #WBoss.lines > 0 then
+        text = text .. "\nLog: " .. WBoss.file
+    end
+    return text
+end
+
+--========================--
 -- Infinite Waves team slot, kept --
 --========================--
 -- The Infinite slot used to be put on only when another mode handed the account back to Infinite, so a team swapped by hand while
@@ -3996,6 +5104,10 @@ function Modes.infObserve(kind, payload)
         inf.kind = "rush"
     elseif payload.erush ~= nil then
         inf.kind = "erush"
+    elseif payload.gboss ~= nil then -- GUILD
+        inf.kind = "gboss"
+    elseif WBoss and WBoss.marks(payload) then -- WORLD
+        inf.kind = "wboss"
     elseif payload.raid ~= nil then
         inf.kind = "raid"
     elseif type(payload.story) == "table" then
@@ -4018,6 +5130,12 @@ function Modes.infBusy()
     if Raid.on or Group.party then return true end
     if Rush.on and (Rush.active or Rush.ready) then return true end
     if Elem.on and (Elem.session or Elem.active or Elem.ready) then return true end
+    if GBoss.on or GBoss.winding then -- GUILD
+        if GBoss.session or GBoss.active or GBoss.ready or GBoss.over then return true end
+    end
+    if WBoss.on or WBoss.winding then -- WORLD
+        if WBoss.session or WBoss.active or WBoss.ready or WBoss.over then return true end
+    end
     return false
 end
 
@@ -4794,12 +5912,9 @@ function Raid.step()
         Raid.active = false -- nothing heard for two minutes: the end message was missed
     end
     if os.clock() < Raid.waitUntil then return 2 end
-    if Rush.on and (Rush.active or Rush.ready) then
-        Raid.last = "Waiting for Boss Rush"
-        return 3
-    end
-    if Elem.on and (Elem.active or Elem.ready) then -- ELEM
-        Raid.last = "Waiting for Elemental Rush"
+    local above = Prio.blocker("raid") -- World Boss, Boss Rush, Guild Boss, Elemental Rush (one order for all, see Prio)
+    if above then
+        Raid.last = "Waiting for " .. above
         return 3
     end
     local remote = Net.get("Raid")
@@ -4852,7 +5967,23 @@ function Raid.step()
     return 5
 end
 
+-- the Auto Raid switch. It is what the shared settings file stores, so it stays as set even on an account whose Role is "No Raid"
 function Raid.setOn(on)
+    Raid.want = on and true or false
+    Raid.apply()
+end
+
+-- Raid runs on THIS account only when the switch is on and its Role is not "No Raid" (see Group.setRole)
+function Raid.apply()
+    Raid.run(Raid.want and Group.role ~= "none")
+    if Group.role == "none" then
+        Raid.last = "No Raid on this account"
+    elseif not Raid.on then
+        Raid.last = "Auto Raid is off" -- leaving "No Raid" with the switch off: drop the old "No Raid" text
+    end
+end
+
+function Raid.run(on)
     on = on and true or false
     if Raid.on == on then return end
     Raid.on = on
@@ -4884,6 +6015,9 @@ function Raid.setOn(on)
 end
 
 function Raid.statusText()
+    if Group.role == "none" then
+        return "No Raid on this account. Auto Raid is " .. (Raid.want and "ON" or "OFF") .. " for the other accounts"
+    end
     local text = (Group.role ~= "solo" and Group.last ~= "") and Group.last or Raid.last
     if Group.role == "host" and Group.watchNote then
         text = text .. "  |  " .. Group.watchNote -- the missing-joiner countdown stays visible between rounds too
@@ -4948,7 +6082,7 @@ end
 function Group.load()
     local raw = readJson(Group.file)
     if not raw or tonumber(raw.userId) ~= Player.UserId then return end -- only this account's own file
-    if raw.role == "solo" or raw.role == "host" or raw.role == "join" then Group.role = raw.role end
+    if raw.role == "solo" or raw.role == "host" or raw.role == "join" or raw.role == "none" then Group.role = raw.role end
     if raw.group == 1 or raw.group == 2 then Group.group = raw.group end
     if type(raw.boss) == "string" and #raw.boss <= 40 then Group.boss = raw.boss end
     if type(raw.diff) == "number" then Group.diff = math.clamp(math.floor(raw.diff), 1, 3) end
@@ -5502,11 +6636,14 @@ function Group.joinStep(remote)
 end
 
 function Group.setRole(role)
-    if (role ~= "solo" and role ~= "host" and role ~= "join") or Group.role == role then return end
+    if (role ~= "solo" and role ~= "host" and role ~= "join" and role ~= "none") or Group.role == role then return end
     if Group.role == "host" then Group.unannounce() end
+    local wasRaiding = Raid.on
     Group.role, Group.party, Group.last, Group.pickRefused = role, nil, "", nil
     Group.save()
-    if Raid.on then
+    if role == "none" or not wasRaiding then
+        Raid.apply() -- "No Raid": stops Raid here (the shared switch is untouched). Away from it: starts Raid again when the switch is on
+    else
         task.spawn(function()
             Raid.leave() -- out of any party of the old role
             if role == "solo" then Group.detach() else pcall(Group.attach) end
@@ -5564,27 +6701,139 @@ end
 -- countdown cannot start a second run, and put back the way it was when this is turned off.
 -- It only reacts to a stage ending: it never pulls the account out of another mode. Boss Rush comes first.
 local Story = {
-    on = false, mode = "repeat",   -- "repeat" the same stage, or "next" go on to the next stage
+    on = false, mode = "repeat",   -- after each stage: "repeat" it, or "next" go on to the next stage
+    stage = 1, diff = 1,           -- the stage being played: what you pick, and in "next" mode it moves on with every win. Saved per account (AntiAfkStory_<UserId>.json)
+    fails = 0, waitUntil = 0, endedAt = 0,
     runs = 0, busy = false, conn = nil, prevAuto = nil,
     last = "Auto Story replay is off",
 }
 
+-- STORY facts, read from the game's own Shared.Story (decompiled in a probe run, not guessed):
+--   * 65 stages in a row (Story.Count), 5 to a chapter (PerChapter): chapters 1-9 are world 1 (stages 1-45), chapters 10-13 are world 2 (46-65)
+--   * 4 difficulties: 1 NORMAL, 2 HARD, 3 NIGHTMARE, 4 ABYSS. ABYSS exists in world 2 only (stage 46 and up)
+--   * the Fight button sends Story "start", stage (1-65), difficulty (1-4)
+--   * a stage opens when the one before it has stars on that difficulty; a difficulty opens when the last world-1 stage is beaten on the
+--     one below. The game's own functions (DiffUnlocked, Unlocked, Prog, UnlockText, StageLockText) say so, and are used below
+Story.diffNames = { "NORMAL", "HARD", "NIGHTMARE", "ABYSS" }
+Story.count, Story.per = 65, 5 -- replaced by the game's own numbers once Shared.Story is read
+
+function Story.diffName(diff)
+    return Story.diffNames[tonumber(diff) or 0] or ("difficulty " .. tostring(diff))
+end
+
+-- the game's Shared.Story (loaded once in the background). nil until it is read
+function Story.defs()
+    local ready, module = Modes.module("StoryDefs", "Shared.Story")
+    return ready and type(module) == "table" and module or nil
+end
+
+-- "8-5 MADNESS" for a stage number
+function Story.stageText(stage)
+    local defs = Story.defs()
+    local info = defs and type(defs.Stages) == "table" and defs.Stages[stage]
+    if type(info) == "table" and info.code then
+        local name = info.name and tostring(info.name) or ""
+        return tostring(info.code) .. (name ~= "" and (" " .. name) or "")
+    end
+    return "stage " .. tostring(stage)
+end
+
+-- nil = this stage can be started (or the game's rules could not be read: then the server decides).
+-- otherwise the game's own reason why not, e.g. "BEAT 8-5 ON HARD TO OPEN 9-1"
+function Story.check(stage, diff)
+    local defs, data = Story.defs(), Data.get()
+    if not (defs and data) then return nil end
+    local ok, reason = pcall(function()
+        if not defs.Stage(stage) then return "there is no stage " .. tostring(stage) end
+        if not defs.DiffUnlocked(data, diff) then
+            return defs.UnlockText(diff) .. " TO UNLOCK " .. defs.Diff(diff).name
+        end
+        if not defs.Unlocked(defs.Prog(data, diff), stage) then
+            return defs.StageLockText(stage, diff)
+        end
+        return nil
+    end)
+    if ok then return reason end
+    return nil
+end
+
+-- starts one stage. 3 tries, 1 s apart. true, or false and the game's reason
+function Story.tryStart(stage, diff)
+    local remote = Net.get("Story")
+    if not (remote and remote:IsA("RemoteFunction")) then return false, "no Story remote" end
+    local reason = "refused"
+    for attempt = 1, 3 do
+        if not (Story.on and App.alive) then return false, "switched off" end
+        local result, message = Net.invoke(remote, 8, "start", stage, diff)
+        if result and result.ok then return true end
+        reason = tostring((result and result.msg) or message or "refused")
+        task.wait(1)
+    end
+    return false, reason
+end
+
+-- while the account is simply idle in Infinite (switched on, a stage just ended long ago, a boss mode gave it back):
+-- start the picked stage. Never while it is in a stage, a raid or a boss fight, and Auto Raid keeps the idle time when it is on
+function Story.idle()
+    if not Story.on or Story.busy then return 5 end
+    local now = os.clock()
+    if now < Story.waitUntil or now - Story.endedAt < 6 then return 3 end
+    if Resume.kind ~= "infinite" or Resume.snap or Resume.busy or Raid.on then return 5 end
+    if Prio.blocker("other") then return 5 end
+    local locked = Story.check(Story.stage, Story.diff)
+    if locked then
+        Story.last = string.format("%s (%s) is locked: %s", Story.stageText(Story.stage), Story.diffName(Story.diff), locked)
+        Story.waitUntil = os.clock() + 120 -- looks again every 2 min: playing on by hand can open it
+        return 5
+    end
+    Story.busy = true
+    local ok, err = pcall(function()
+        local switched = Modes.useSlot(Modes.slots.story) -- 0 = Current: nothing happens
+        local started, reason = Story.tryStart(Story.stage, Story.diff)
+        if started then
+            Story.runs, Story.fails = Story.runs + 1, 0
+            Story.waitUntil = os.clock() + 15 -- the game's own state message needs a moment to say "story"
+            Story.last = string.format("%s (%s) started%s", Story.stageText(Story.stage), Story.diffName(Story.diff),
+                switched and "" or ", team slot not switched")
+        else
+            Story.fails = Story.fails + 1
+            Story.waitUntil = os.clock() + (Story.fails >= 3 and 300 or 30)
+            Story.last = string.format("%s (%s) refused: %s%s", Story.stageText(Story.stage), Story.diffName(Story.diff), tostring(reason),
+                Story.fails >= 3 and ". Trying again in 5 min" or "")
+        end
+    end)
+    Story.busy = false -- always reset
+    if not ok then Story.last = "Story error: " .. tostring(err) end
+    return 3
+end
+
 function Story.finish(info)
     if not Story.on or Story.busy then return end
-    if Rush.on and (Rush.active or Rush.ready or Resume.busy) then
-        Story.last = "Waiting for Boss Rush"
+    local above = Prio.blocker("other") -- every fighting mode goes before a Story replay (see Prio)
+    if above then
+        Story.last = "Waiting for " .. above
         return
     end
-    if Elem.on and (Elem.active or Elem.ready or Resume.busy) then -- ELEM
-        Story.last = "Waiting for Elemental Rush"
+    if Resume.busy and (Rush.on or Elem.on or GBoss.on or WBoss.on) then
+        Story.last = "Waiting for the previous mode to be put back"
         return
     end
-    local stage, diff = tonumber(info.stage), tonumber(info.diff)
-    local pickStage, pickDiff = stage, diff
+    -- the stage being played is the one picked in the lists (whatever just ended). "next" moves it on after a win
+    local pickStage, pickDiff = Story.stage, Story.diff
     if Story.mode == "next" and info.win and tonumber(info.nextStage) and tonumber(info.nextDiff) then
         pickStage, pickDiff = tonumber(info.nextStage), tonumber(info.nextDiff)
     end
     if not (pickStage and pickDiff) then return end
+    local locked = Story.check(pickStage, pickDiff)
+    if locked and (pickStage ~= Story.stage or pickDiff ~= Story.diff) then
+        pickStage, pickDiff = Story.stage, Story.diff -- the next stage is not open: replay the current one
+        locked = Story.check(pickStage, pickDiff)
+    end
+    if locked then
+        Story.last = string.format("%s (%s) is locked: %s", Story.stageText(pickStage), Story.diffName(pickDiff), locked)
+        Story.waitUntil = os.clock() + 120 -- Story.idle looks again every 2 min
+        return
+    end
     Story.busy = true
     task.wait(0.3) -- the server needs a moment to close the stage
     local switched = Modes.useSlot(Modes.slots.story) -- 0 = Current: nothing happens
@@ -5599,18 +6848,24 @@ function Story.finish(info)
                 break
             end
             reason = tostring((result and result.msg) or message or "refused")
-            if attempt == 1 and stage and diff and (pickStage ~= stage or pickDiff ~= diff) then
-                pickStage, pickDiff = stage, diff -- the next stage is not open: repeat this one
+            if attempt == 1 and (pickStage ~= Story.stage or pickDiff ~= Story.diff) then
+                pickStage, pickDiff = Story.stage, Story.diff -- the next stage was refused: replay the current one
             end
             task.wait(1)
         end
     end
     if started then
-        Story.runs = Story.runs + 1
-        Story.last = string.format("Stage %d (difficulty %d) started%s", pickStage, pickDiff,
+        Story.runs, Story.fails = Story.runs + 1, 0
+        Story.last = string.format("%s (%s) started%s", Story.stageText(pickStage), Story.diffName(pickDiff),
             switched and "" or ", team slot not switched")
+        if pickStage ~= Story.stage or pickDiff ~= Story.diff then
+            Story.stage, Story.diff = pickStage, pickDiff -- "next": the lists now show the stage being played
+            if Story.pickerReady then pcall(Story.syncPicker) end
+        end
     else
-        Story.last = "Story: " .. reason .. ". Stopped after 3 tries"
+        Story.fails = Story.fails + 1
+        Story.waitUntil = os.clock() + 300 -- Story.idle tries again later
+        Story.last = "Story: " .. reason .. ". Stopped after 3 tries (trying again in 5 min)"
     end
     Story.busy = false
 end
@@ -5628,14 +6883,26 @@ function Story.setOn(on)
             local remote = Net.get("Battle")
             if remote and remote:IsA("RemoteEvent") then
                 Story.conn = connect(remote.OnClientEvent, function(kind, payload)
-                    if kind == "storyend" and type(payload) == "table" then
+                    if type(payload) ~= "table" then return end
+                    if kind == "storyend" then
+                        Story.endedAt = os.clock()
                         task.spawn(Story.finish, payload)
+                    elseif kind == "state" or kind == "wave" then
+                        Resume.observe(kind, payload) -- so Story.idle knows when the account is idle in Infinite
                     end
                 end)
             end
         end
+        Story.fails, Story.waitUntil = 0, 0
+        startLoop("story-idle", function(isAlive)
+            while isAlive() and Story.on do
+                local ok, pause = pcall(Story.idle)
+                sleep(ok and tonumber(pause) or 10, isAlive)
+            end
+        end)
         return
     end
+    stopLoop("story-idle")
     disconnect(Story.conn)
     Story.conn = nil
     if Story.prevAuto ~= nil then
@@ -5645,11 +6912,13 @@ function Story.setOn(on)
 end
 
 function Story.statusText()
-    return string.format("%s  |  runs started: %d", Story.last, Story.runs)
+    local text = string.format("%s  |  runs started: %d", Story.last, Story.runs)
+    text = text .. string.format("\nStage: %s, %s", Story.stageText(Story.stage), Story.diffName(Story.diff))
+    return text
 end
 
 -- where the floating circle sits (and where the window opens): remembered when you drag it.
--- Ui also holds the handles of the window's rows and boxes (Ui.afkSwitch, Ui.tradeNameBox ...) that the tab refreshers update:
+-- Ui also holds the handles of the window's rows and boxes (Ui.afkSwitch, Ui.tradeSendList ...) that the tab refreshers update:
 -- they live in this one table, not in top-level locals, because Luau allows only 200 locals in the main function.
 local Ui = { bubbleX = 10, bubbleY = 64 } -- 64: just below Roblox's own buttons in the top-left corner
 
@@ -5719,6 +6988,9 @@ function Save.load()
         claim = cleanBool(raw.autoClaim),
         replay = cleanBool(raw.autoReplay), -- REPLAY
         rush = cleanBool(raw.autoRush),
+        guildBoss = cleanBool(raw.autoGuildBoss), -- GUILD
+        worldBoss = cleanBool(raw.autoWorldBoss), -- WORLD
+        worldFights = type(raw.worldFights) == "number" and math.clamp(math.floor(raw.worldFights), 0, 50) or nil,
         rushId = type(raw.rushId) == "string" and #raw.rushId <= 40 and raw.rushId or nil,
         slotInfinite = type(raw.slotInfinite) == "number" and math.clamp(math.floor(raw.slotInfinite), 0, 9) or nil,
         slotRush = type(raw.slotRush) == "number" and math.clamp(math.floor(raw.slotRush), 0, 9) or nil,
@@ -5737,8 +7009,10 @@ function Save.load()
         crestManual = cleanBool(raw.crestManual),
         crestUpgrade = cleanBool(raw.crestUpgrade),
         resume = cleanBool(raw.resume),
-        storyReplay = cleanBool(raw.autoStoryReplay),
-        storyMode = (raw.storyMode == "repeat" or raw.storyMode == "next") and raw.storyMode or nil,
+        storyReplay = cleanBool(raw.autoStoryReplay), -- STORY: only read for the one-time take-over into the account's own file (Story.applySaved); no longer written here
+        storyMode = raw.storyMode == "next" and "next" or ((raw.storyMode == "repeat" or raw.storyMode == "chosen") and "repeat" or nil),
+        storyStage = type(raw.storyStage) == "number" and math.clamp(math.floor(raw.storyStage), 1, 500) or nil,
+        storyDiff = type(raw.storyDiff) == "number" and math.clamp(math.floor(raw.storyDiff), 1, 4) or nil,
         bubbleX = type(raw.bubbleX) == "number" and math.clamp(math.floor(raw.bubbleX), 0, 5000) or nil,
         bubbleY = type(raw.bubbleY) == "number" and math.clamp(math.floor(raw.bubbleY), 0, 5000) or nil,
         crestHeroes = cleanList(raw.crestHeroes, nil, 30),
@@ -5753,7 +7027,7 @@ function Save.load()
         hookGear = cleanBool(raw.hookGear),
         tradeSend = cleanBool(raw.tradeSend),
         tradeAccept = cleanBool(raw.tradeAccept),
-        tradeTarget = type(raw.tradeTarget) == "string" and #raw.tradeTarget <= 40 and raw.tradeTarget or nil,
+        tradeTarget = type(raw.tradeTarget) == "string" and #raw.tradeTarget <= 40 and raw.tradeTarget or nil, -- TRADE: only read, for the one-time take-over into the lists file (Trade.loadLists)
         tradeSel = cleanList(raw.tradeSel, nil, 200),
         tradeMax = type(raw.tradeMax) == "number" and math.clamp(math.floor(raw.tradeMax), 1, 50) or nil,
         tradeAmount = type(raw.tradeAmount) == "number" and math.clamp(math.floor(raw.tradeAmount), 0, 100000) or nil,
@@ -5786,13 +7060,16 @@ function Save.signature()
         tostring(Replay.on), -- REPLAY
         tostring(Rush.on),
         Rush.id,
+        tostring(GBoss.on), -- GUILD
+        tostring(WBoss.on), -- WORLD
+        tostring(WBoss.cap),
         tostring(Modes.slots.infinite),
         tostring(Modes.slots.rush),
         tostring(Modes.slots.raid),
         tostring(Modes.slots.story),
         tostring(Modes.slots.world),
         tostring(Modes.slots.guild),
-        tostring(Raid.on),
+        tostring(Raid.want),
         table.concat(sortedCopy(Raid.bosses), ","),
         table.concat(sortedCopy(Raid.diffs), ","),
         tostring(Crest.on),
@@ -5801,8 +7078,6 @@ function Save.signature()
         tostring(Crest.manual),
         tostring(Crest.upgrade),
         tostring(Resume.on),
-        tostring(Story.on),
-        Story.mode,
         tostring(Ui.bubbleX),
         tostring(Ui.bubbleY),
         table.concat(sortedCopy(Crest.picked), ","),
@@ -5817,7 +7092,6 @@ function Save.signature()
         tostring(Hook.gearOn),
         tostring(Trade.send),
         tostring(Trade.accept),
-        Trade.target,
         table.concat(Trade.selectedList(), ","),
         string.format("%.0f", Trade.maxPerTrade),
         string.format("%.0f", Trade.stackAmount),
@@ -5860,6 +7134,9 @@ function Save.flush()
             autoClaim = Claim.on,
             autoReplay = Replay.on, -- REPLAY
             autoRush = Rush.on,
+            autoGuildBoss = GBoss.on, -- GUILD
+            autoWorldBoss = WBoss.on, -- WORLD
+            worldFights = WBoss.cap,
             rushId = Rush.id,
             slotInfinite = Modes.slots.infinite,
             slotRush = Modes.slots.rush,
@@ -5867,7 +7144,7 @@ function Save.flush()
             slotStory = Modes.slots.story,
             slotWorld = Modes.slots.world,
             slotGuild = Modes.slots.guild,
-            autoRaid = Raid.on,
+            autoRaid = Raid.want,
             raidBosses = sortedCopy(Raid.bosses),
             raidDiffs = sortedCopy(Raid.diffs),
             autoCrest = Crest.on,
@@ -5876,8 +7153,6 @@ function Save.flush()
             crestManual = Crest.manual,
             crestUpgrade = Crest.upgrade,
             resume = Resume.on,
-            autoStoryReplay = Story.on,
-            storyMode = Story.mode,
             bubbleX = Ui.bubbleX,
             bubbleY = Ui.bubbleY,
             crestHeroes = sortedCopy(Crest.picked),
@@ -5892,7 +7167,6 @@ function Save.flush()
             hookGear = Hook.gearOn,
             tradeSend = Trade.send,
             tradeAccept = Trade.accept,
-            tradeTarget = Trade.target,
             tradeSel = Trade.selectedList(),
             tradeMax = Trade.maxPerTrade,
             tradeAmount = Trade.stackAmount,
@@ -6007,6 +7281,167 @@ function Elem.flush()
     else
         Elem.saveFailed = true -- stop trying instead of failing again every 2 seconds
     end
+end
+
+-- STORY: the Auto Story switch, mode, stage and difficulty are saved PER ACCOUNT too, the same way as Elemental Rush above (own file
+-- named by the UserId, a backup written second, written only when something changed). In "next" mode the stage moves on with every
+-- win, so with one shared file the clones kept overwriting each other's stage. The Story TEAM SLOT is not here: Modes.slots.story
+-- stays in the shared file with the other Team slots.
+--   * first start of this build on an account (no own file yet): the values the shared file still holds are taken over once and
+--     written to the own file with the first save, so nothing is lost when the shared file stops carrying them
+Story.file = "AntiAfkStory_" .. tostring(Player.UserId) .. ".json"
+Story.backup = "AntiAfkStory_" .. tostring(Player.UserId) .. ".bak.json"
+Story.baseline, Story.armed, Story.saveFailed, Story.savedOn, Story.migrated = nil, false, false, nil, false
+
+function Story.signature()
+    return table.concat({
+        tostring(Story.on),
+        tostring(Story.mode),
+        tostring(Story.stage),
+        tostring(Story.diff),
+    }, "|")
+end
+
+-- reads this account's file and applies it. `old` is the table Save.load() gave (the shared file), used only when there is no own file.
+-- Runs before the Story picker is built, so the lists start with these values
+function Story.applySaved(old)
+    if not Save.active then return end
+    local raw = Elem.readFile(Story.file) or Elem.readFile(Story.backup) -- same check as Elemental Rush: only this account's own file
+    if not raw then
+        if type(old) ~= "table" then return end
+        raw = { autoStory = old.storyReplay, mode = old.storyMode, stage = old.storyStage, diff = old.storyDiff }
+        Story.migrated = raw.autoStory ~= nil or raw.mode ~= nil or raw.stage ~= nil or raw.diff ~= nil
+        if not Story.migrated then return end
+    end
+    if raw.autoStory == true or raw.autoStory == false then
+        Story.savedOn = raw.autoStory
+    end
+    if raw.mode == "next" then
+        Story.mode = "next"
+    elseif raw.mode == "repeat" or raw.mode == "chosen" then
+        Story.mode = "repeat"
+    end
+    if type(raw.stage) == "number" then
+        Story.stage = math.clamp(math.floor(raw.stage), 1, 500) -- cut down to the game's own count when the picker is built
+    end
+    if type(raw.diff) == "number" then
+        Story.diff = math.clamp(math.floor(raw.diff), 1, 4)
+    end
+end
+
+function Story.arm()
+    -- a value taken over from the shared file has no own file yet: an empty baseline makes the first flush write it
+    Story.baseline = Story.migrated and "" or Story.signature()
+    Story.armed = true
+end
+
+-- writes this account's file if something changed since the last write
+function Story.flush()
+    if not (Save.active and Story.armed) or Story.saveFailed then return end
+    local signature = Story.signature()
+    if signature == Story.baseline then return end
+    local okEncode, text = pcall(function()
+        return HttpService:JSONEncode({
+            version = 1,
+            userId = Player.UserId,
+            autoStory = Story.on,
+            mode = Story.mode,
+            stage = Story.stage,
+            diff = Story.diff,
+        })
+    end)
+    if okEncode and pcall(writefile, Story.file, text) then
+        pcall(writefile, Story.backup, text)
+        Story.baseline = signature
+    else
+        Story.saveFailed = true -- stop trying instead of failing again every 2 seconds
+    end
+end
+
+-- TRADE: the Auto send and Auto accept lists are ONE file for every clone that shares the workspace folder (same HWID or not).
+--   * written only when somebody EDITS a list, never on a timer, so a clone that did not touch the lists can never overwrite them
+--   * every edit first re-reads the file, so it is added to what the other clones saved a moment ago
+--   * the clones that are running take over a change within about 5 s (Trade.step) or when a list is opened
+--   * players are stored as name + account id; names are only for show, the id decides
+Trade.listFile = "AntiAfkTradeLists.json"
+Trade.listText = nil -- the text of the file as it was read / written last, to tell when another clone changed it
+
+-- a list as read from the file: only well-formed players, no duplicates, no more than the list may hold
+function Trade.cleanEntries(value)
+    local out, seen = {}, {}
+    if type(value) ~= "table" then return out end
+    for _, item in ipairs(value) do
+        if type(item) == "table" and type(item.name) == "string" and #item.name >= 1 and #item.name <= 20
+            and not string.find(item.name, "[^%w_]") then
+            local id = tonumber(item.id)
+            if id and id > 0 then
+                id = math.floor(id)
+                if not seen[id] and #out < Trade.LIST_MAX then
+                    seen[id] = true
+                    table.insert(out, { name = item.name, id = id })
+                end
+            end
+        end
+    end
+    return out
+end
+
+-- the decoded file and its text, or nil
+function Trade.readListFile()
+    if not Save.active then return nil end
+    if typeof(isfile) == "function" then
+        local okFile, exists = pcall(isfile, Trade.listFile)
+        if not (okFile and exists) then return nil end
+    end
+    local okRead, text = pcall(readfile, Trade.listFile)
+    if not (okRead and type(text) == "string") then return nil end
+    local okDecode, raw = pcall(function()
+        return HttpService:JSONDecode(text)
+    end)
+    if not (okDecode and type(raw) == "table") then return nil end
+    return raw, text
+end
+
+-- takes over what the file holds when it changed since the last look
+function Trade.pollLists()
+    local raw, text = Trade.readListFile()
+    if not raw or text == Trade.listText then return end
+    Trade.listText = text
+    Trade.lists.send, Trade.lists.accept = Trade.cleanEntries(raw.send), Trade.cleanEntries(raw.accept)
+    Trade.listRev = Trade.listRev + 1
+end
+
+function Trade.saveLists()
+    if not Save.active then return end
+    local okEncode, text = pcall(function()
+        return HttpService:JSONEncode({ version = 1, send = Trade.lists.send, accept = Trade.lists.accept })
+    end)
+    if okEncode and pcall(writefile, Trade.listFile, text) then
+        Trade.listText = text
+    else
+        Trade.listNote = "Could not write " .. Trade.listFile
+    end
+end
+
+-- at start: the lists from the file. With no file yet (first run of this build) the old single username becomes the first player of
+-- BOTH lists, because it used to be both the send target and the accept target
+function Trade.loadLists()
+    if not Save.active then return end
+    local raw, text = Trade.readListFile()
+    if raw then
+        Trade.listText = text
+        Trade.lists.send, Trade.lists.accept = Trade.cleanEntries(raw.send), Trade.cleanEntries(raw.accept)
+        return
+    end
+    local old = Trade.legacyTarget
+    if type(old) ~= "string" or old == "" then return end
+    Trade.lookup(old, function(ok, name, id)
+        if not ok then return end
+        Trade.pollLists() -- another clone may have written the file meanwhile
+        local a = Trade.listAdd("send", name, id)
+        local b = Trade.listAdd("accept", name, id)
+        if a or b then Trade.saveLists() end
+    end)
 end
 
 --========================--
@@ -6705,6 +8140,7 @@ end
 -- pick(saved, fallback) gives the saved on/off value if there is one, else the CONFIG value.
 local Saved = Save.load()
 Elem.applySaved() -- ELEM: its switch and picks come from this account's own file
+Story.applySaved(Saved) -- STORY: its switch, mode, stage and difficulty come from this account's own file
 local function pick(saved, fallback)
     if saved ~= nil then
         return saved
@@ -6717,6 +8153,7 @@ if Saved and Saved.reserve then
 end
 if Saved then
     if Saved.rushId then Rush.id = Saved.rushId end
+    if Saved.worldFights then WBoss.cap = Saved.worldFights end -- WORLD
     if Saved.slotInfinite then Modes.slots.infinite = Saved.slotInfinite end
     if Saved.slotRush then Modes.slots.rush = Saved.slotRush end
     if Saved.slotRaid then Modes.slots.raid = Saved.slotRaid end
@@ -6736,7 +8173,6 @@ if Saved then
     if Saved.crestManual ~= nil then Crest.manual = Saved.crestManual end
     if Saved.crestUpgrade ~= nil then Crest.upgrade = Saved.crestUpgrade end
     if Saved.resume ~= nil then Resume.on = Saved.resume end
-    if Saved.storyMode then Story.mode = Saved.storyMode end
     if Saved.bubbleX then Ui.bubbleX = Saved.bubbleX end
     if Saved.bubbleY then Ui.bubbleY = Saved.bubbleY end
     if Saved.crestHeroes then Crest.picked = Saved.crestHeroes end
@@ -6768,10 +8204,9 @@ if Saved then
     for _, id in ipairs(Saved.tradeSel or {}) do
         Trade.selected[tostring(id)] = true
     end
-    if Saved.tradeTarget and Saved.tradeTarget ~= "" then
-        Trade.setTarget(Saved.tradeTarget)
-    end
+    Trade.legacyTarget = Saved.tradeTarget -- the old single username: becomes the first player of both lists when there is no lists file yet
 end
+Trade.loadLists() -- TRADE: the Auto send / Auto accept lists come from the one file every clone shares
 local savedCounts
 if Saved and Saved.counts then
     savedCounts = {}
@@ -6994,44 +8429,248 @@ end)
 section("Status")
 Ui.hookValue = statRow("Discord")
 
--- Trade: auto send / accept with one player, plus the picker for what to trade
+-- Player pick list (Auto send / Auto accept). One compact bar showing who is picked. Tap it to open: a box to type a username that is
+-- not in the server (Add / Enter), then one button for every player in this server and for everybody already on the list.
+-- Tap a button to add or remove that player. Green = on the list, amber = on the list but not in this server (tap to remove).
+-- `which` is "send" or "accept": the two lists are separate, and the same on every clone (see Trade.lists).
+function Ui.playerList(title, which)
+    local HEADER_H, ADD_H, HINT_H = 34, 32, 40
+    local frame = row(HEADER_H)
+    local header = new("TextButton", {
+        Parent = frame,
+        Size = UDim2.new(1, 0, 0, HEADER_H),
+        BackgroundColor3 = C.bar,
+        BorderSizePixel = 0,
+        AutoButtonColor = false,
+        Text = "",
+    })
+    new("UICorner", { Parent = header, CornerRadius = UDim.new(0, 8) })
+    local titleWidth = math.min(math.floor(#title * 6.6) + 6, math.floor((WIDTH - 28) * 0.5))
+    makeLabel({
+        Parent = header,
+        Position = UDim2.fromOffset(10, 0),
+        Size = UDim2.new(0, titleWidth, 1, 0),
+        Font = Enum.Font.GothamBold,
+        TextSize = 12,
+        TextColor3 = C.sub,
+        TextTruncate = Enum.TextTruncate.AtEnd,
+        Text = title,
+    })
+    local valueLabel = makeLabel({
+        Parent = header,
+        Position = UDim2.fromOffset(10 + titleWidth, 0),
+        Size = UDim2.new(1, -(10 + titleWidth + 30), 1, 0),
+        Font = Enum.Font.GothamMedium,
+        TextSize = 12,
+        TextXAlignment = Enum.TextXAlignment.Right,
+        TextTruncate = Enum.TextTruncate.AtEnd,
+        Text = "",
+    })
+    local chevron = makeLabel({
+        Parent = header,
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = UDim2.new(1, -15, 0.5, 0),
+        Size = UDim2.fromOffset(14, 14),
+        Font = Enum.Font.GothamBold,
+        TextSize = 14,
+        TextColor3 = C.sub,
+        TextXAlignment = Enum.TextXAlignment.Center,
+        Text = ">",
+        Rotation = 90,
+    })
+
+    local panel = new("Frame", {
+        Parent = frame,
+        BackgroundTransparency = 1,
+        Position = UDim2.fromOffset(0, HEADER_H + 6),
+        Size = UDim2.new(1, 0, 0, ADD_H),
+        Visible = false,
+    })
+    local box = new("TextBox", {
+        Parent = panel,
+        Size = UDim2.new(1, -66, 0, ADD_H),
+        BackgroundColor3 = C.bar,
+        BorderSizePixel = 0,
+        Font = Enum.Font.GothamMedium,
+        TextSize = 12,
+        TextColor3 = C.text,
+        PlaceholderText = "type a username to add",
+        PlaceholderColor3 = C.sub,
+        ClearTextOnFocus = false,
+        TextTruncate = Enum.TextTruncate.AtEnd,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        Text = "",
+    })
+    new("UICorner", { Parent = box, CornerRadius = UDim.new(0, 8) })
+    new("UIPadding", { Parent = box, PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) })
+    local addButton = new("TextButton", {
+        Parent = panel,
+        AnchorPoint = Vector2.new(1, 0),
+        Position = UDim2.new(1, 0, 0, 0),
+        Size = UDim2.fromOffset(60, ADD_H),
+        BackgroundColor3 = C.on,
+        BorderSizePixel = 0,
+        AutoButtonColor = false,
+        Font = Enum.Font.GothamBold,
+        TextSize = 12,
+        TextColor3 = C.dark,
+        Text = "Add",
+    })
+    new("UICorner", { Parent = addButton, CornerRadius = UDim.new(0, 8) })
+    local grid = new("Frame", {
+        Parent = panel,
+        BackgroundTransparency = 1,
+        Position = UDim2.fromOffset(0, ADD_H + 6),
+        Size = UDim2.new(1, 0, 0, 32),
+    })
+    new("UIGridLayout", {
+        Parent = grid,
+        CellSize = UDim2.new(0.5, -3, 0, 32),
+        CellPadding = UDim2.fromOffset(6, 6),
+        SortOrder = Enum.SortOrder.LayoutOrder,
+    })
+    local empty = makeLabel({
+        Parent = panel,
+        Position = UDim2.fromOffset(0, ADD_H + 6),
+        Size = UDim2.new(1, 0, 0, 18),
+        TextSize = 11,
+        TextColor3 = C.sub,
+        Text = "Nobody else is in this server. Type a username above.",
+    })
+    local hint = makeLabel({
+        Parent = panel,
+        Size = UDim2.new(1, 0, 0, HINT_H),
+        TextSize = 10,
+        TextColor3 = C.sub,
+        TextWrapped = true,
+        TextYAlignment = Enum.TextYAlignment.Top,
+        Text = "Tap a name to add or remove it. Green: on the list. Amber: on the list but not in this server (tap to remove). This account is always skipped.",
+    })
+
+    local group = { open = false, buttons = {}, sig = nil }
+
+    local function resize(count)
+        local gridHeight = count > 0 and (math.ceil(count / 2) * 38 - 6) or 18
+        grid.Size = UDim2.new(1, 0, 0, gridHeight)
+        empty.Visible = count == 0
+        hint.Position = UDim2.fromOffset(0, ADD_H + 6 + gridHeight + 6)
+        local panelHeight = ADD_H + 6 + gridHeight + 6 + HINT_H
+        panel.Size = UDim2.new(1, 0, 0, panelHeight)
+        frame.Size = UDim2.new(1, 0, 0, group.open and (HEADER_H + 6 + panelHeight) or HEADER_H)
+    end
+
+    -- everybody on the list (in list order), then the other players of this server (by name)
+    local function candidates()
+        local out, listed = {}, {}
+        for _, entry in ipairs(Trade.lists[which]) do
+            listed[entry.id] = true
+            table.insert(out, { name = entry.name, id = entry.id, picked = true, here = Players:GetPlayerByUserId(entry.id) ~= nil })
+        end
+        local others = {}
+        for _, other in ipairs(Players:GetPlayers()) do
+            if other.UserId ~= Player.UserId and not listed[other.UserId] then
+                table.insert(others, { name = other.Name, id = other.UserId, picked = false, here = true })
+            end
+        end
+        table.sort(others, function(x, y) return lower(x.name) < lower(y.name) end)
+        for _, item in ipairs(others) do
+            table.insert(out, item)
+        end
+        return out
+    end
+
+    function group.draw()
+        local list = Trade.lists[which]
+        if #list == 0 then
+            setText(valueLabel, "Nobody picked", C.sub)
+        elseif #list == 1 then
+            setText(valueLabel, list[1].name, C.text)
+        else
+            setText(valueLabel, string.format("%s  +%d", list[1].name, #list - 1), C.text)
+        end
+        if not group.open then
+            group.sig = nil -- rebuilt when it is opened
+            return
+        end
+        local items = candidates()
+        local parts = {}
+        for _, item in ipairs(items) do
+            table.insert(parts, item.id .. (item.picked and "p" or "n") .. (item.here and "h" or "a"))
+        end
+        local sig = table.concat(parts, ",")
+        if sig == group.sig then return end
+        group.sig = sig
+        for _, button in ipairs(group.buttons) do
+            button:Destroy()
+        end
+        group.buttons = {}
+        for index, item in ipairs(items) do
+            local label = item.name .. (item.id == Player.UserId and " (you)" or "")
+            local button = new("TextButton", {
+                Parent = grid,
+                LayoutOrder = index,
+                BackgroundColor3 = item.picked and (item.here and C.on or C.warn) or C.bar,
+                BorderSizePixel = 0,
+                AutoButtonColor = false,
+                Font = Enum.Font.GothamMedium,
+                TextSize = 12,
+                TextColor3 = item.picked and C.dark or C.sub,
+                TextTruncate = Enum.TextTruncate.AtEnd,
+                Text = label,
+            })
+            new("UICorner", { Parent = button, CornerRadius = UDim.new(0, 8) })
+            button.Activated:Connect(function() -- a button of a rebuilt list goes away with its connection
+                Trade.listToggle(which, item.name, item.id)
+                group.draw()
+            end)
+            table.insert(group.buttons, button)
+        end
+        resize(#items)
+    end
+
+    function group.setOpen(open)
+        open = open and true or false
+        if group.open == open then return end
+        group.open = open
+        panel.Visible = open
+        header.BackgroundColor3 = open and C.stroke or C.bar
+        tween(chevron, { Rotation = open and -90 or 90 })
+        if open then
+            pcall(Trade.pollLists) -- the other clones may have changed the list
+            group.sig = nil
+            group.draw()
+        else
+            resize(#group.buttons)
+        end
+    end
+    connect(header.Activated, function()
+        group.setOpen(not group.open)
+    end)
+
+    local function submit()
+        local text = box.Text
+        if Trade.cleanName(text) == "" then return end
+        box.Text = ""
+        Trade.addByName(which, text)
+    end
+    connect(addButton.Activated, submit)
+    connect(box.FocusLost, function(enterPressed)
+        if enterPressed then submit() end
+    end)
+
+    resize(0)
+    group.draw()
+    return group
+end
+
+-- Trade: auto send / accept with the players of two separate lists, plus the picker for what to trade
 usePage(5)
 section("Auto trade")
-Ui.tradeSendSwitch = switchRow("Auto send", "Asks your target, offers your picks")
-Ui.tradeAcceptSwitch = switchRow("Auto accept", "Only trades asked by your target")
-
-Ui.tradeNameRow = row(36)
-makeLabel({
-    Parent = Ui.tradeNameRow,
-    Size = UDim2.new(0, 74, 1, 0),
-    Font = Enum.Font.GothamBold,
-    TextSize = 14,
-    Text = "Username",
-})
-Ui.tradeNameBox = new("TextBox", {
-    Parent = Ui.tradeNameRow,
-    AnchorPoint = Vector2.new(1, 0.5),
-    Position = UDim2.new(1, 0, 0.5, 0),
-    Size = UDim2.new(1, -80, 0, 32),
-    BackgroundColor3 = C.bar,
-    BorderSizePixel = 0,
-    Font = Enum.Font.GothamMedium,
-    TextSize = 12,
-    TextColor3 = C.text,
-    PlaceholderText = "exact Roblox username",
-    PlaceholderColor3 = C.sub,
-    ClearTextOnFocus = false,
-    TextTruncate = Enum.TextTruncate.AtEnd,
-    TextXAlignment = Enum.TextXAlignment.Left,
-    Text = Trade.target,
-})
-new("UICorner", { Parent = Ui.tradeNameBox, CornerRadius = UDim.new(0, 8) })
-new("UIPadding", { Parent = Ui.tradeNameBox, PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) })
-connect(Ui.tradeNameBox.FocusLost, function()
-    Trade.setTarget(Ui.tradeNameBox.Text)
-    Ui.tradeNameBox.Text = Trade.target
-end)
-Ui.tradeTargetValue = statRow("Target")
+Ui.tradeSendSwitch = switchRow("Auto send", "Asks the players on its list, offers your picks")
+Ui.tradeSendList = Ui.playerList("Send to", "send")
+Ui.tradeAcceptSwitch = switchRow("Auto accept", "Only trades asked by the players on its list")
+Ui.tradeAcceptList = Ui.playerList("Accept from", "accept")
+Ui.tradeListValue = statRow("Lists")
 
 section("Safety")
 Ui.tradeWornSwitch = switchRow("Include equipped", "Off: worn gear, pet, last fighter stay")
@@ -7408,8 +9047,25 @@ Ui.tradeNote = makeLabel({
 picker.ready = true
 Ui.drawPicked()
 
--- Modes: Boss Rush and team slots
+-- Modes: World Boss, Boss Rush, Guild Boss, Elemental Rush, Raid ... (the order of the priority) and team slots
 usePage(6)
+-- WORLD: Auto World Boss
+section("World Boss")
+WBoss.ui = switchRow("Auto World Boss", "Fights him every time he is up (every 6 hours, for 1 hour)")
+Ui.worldFightsBox = numberRow("Fights per boss (0 = until refused)", WBoss.cap, function(value)
+    WBoss.cap = math.clamp(math.floor(value), 0, 50)
+    Ui.worldFightsBox.Text = tostring(WBoss.cap)
+end)
+WBoss.status = makeLabel({
+    Parent = row(58),
+    Size = UDim2.fromScale(1, 1),
+    TextSize = 11,
+    TextColor3 = C.sub,
+    TextWrapped = true,
+    TextYAlignment = Enum.TextYAlignment.Top,
+    Text = WBoss.last,
+})
+
 section("Boss Rush")
 Rush.ui = switchRow("Auto Boss Rush", "Clears the picked rush, then back to Infinite")
 Rush.group = chipGroup("Boss Rush", { "bijuu" }, { Rush.id }, 1, function(list)
@@ -7424,6 +9080,19 @@ Rush.status = makeLabel({
     TextWrapped = true,
     TextYAlignment = Enum.TextYAlignment.Top,
     Text = Rush.last,
+})
+
+-- GUILD: Auto Guild Boss
+section("Guild Boss")
+GBoss.ui = switchRow("Auto Guild Boss", "Fights the week's guild boss until no fights are left")
+GBoss.status = makeLabel({
+    Parent = row(58),
+    Size = UDim2.fromScale(1, 1),
+    TextSize = 11,
+    TextColor3 = C.sub,
+    TextWrapped = true,
+    TextYAlignment = Enum.TextYAlignment.Top,
+    Text = GBoss.last,
 })
 
 -- ELEM: Elemental Rush
@@ -7483,6 +9152,7 @@ end)
 Group.roleGroup.add("solo", "Solo (no group)")
 Group.roleGroup.add("host", "Group host")
 Group.roleGroup.add("join", "Group joiner")
+Group.roleGroup.add("none", "No Raid (skip Raid on this account)")
 Group.numberGroup = chipGroup("Group", {}, { tostring(Group.group) }, 2, function(list)
     if Group.uiReady and list[1] then Group.setGroup(tonumber(list[1])) end
 end)
@@ -7523,14 +9193,89 @@ Group.unitGroup.add("-", "Game default")
 Group.uiReady = true
 
 section("Story")
-Story.ui = switchRow("Auto Story replay", "Starts the next run the moment a stage ends")
+Story.ui = switchRow("Auto Story", "Plays the stage you pick, then replays it or goes on")
+-- the stage to play: a chapter, then one of its 5 stages. The lists are filled from the game's own Shared.Story below
+Story.pickerReady = false
+function Story.chapterOf(stage)
+    return math.floor((stage - 1) / Story.per) + 1
+end
+-- shows only the stages of the picked chapter and marks the picked ones
+function Story.syncPicker()
+    local chapter = Story.chapterOf(Story.stage)
+    for n = 1, Story.count do
+        Story.stageGroup.setVisible(tostring(n), Story.chapterOf(n) == chapter)
+    end
+    Story.chapterGroup.set({ tostring(chapter) })
+    Story.stageGroup.set({ tostring(Story.stage) })
+    Story.diffGroup.set({ tostring(Story.diff) })
+end
+Story.chapterGroup = chipGroup("Chapter", {}, { tostring(Story.chapterOf(Story.stage)) }, 1, function(list)
+    if not Story.pickerReady or not list[1] then return end
+    local chapter = tonumber(list[1])
+    if chapter and Story.chapterOf(Story.stage) ~= chapter then
+        Story.stage = (chapter - 1) * Story.per + 1 -- the first stage of the new chapter
+        Story.syncPicker()
+    end
+end)
+Story.stageGroup = chipGroup("Stage", {}, { tostring(Story.stage) }, 1, function(list)
+    if Story.pickerReady and list[1] then
+        Story.stage = tonumber(list[1]) or Story.stage
+    end
+end)
+Story.diffGroup = chipGroup("Difficulty", {}, { tostring(Story.diff) }, 2, function(list)
+    if list[1] then Story.diff = tonumber(list[1]) or Story.diff end
+end)
+for index, name in ipairs(Story.diffNames) do
+    Story.diffGroup.add(tostring(index), index == 4 and (name .. " (world 2 only)") or name)
+end
+-- fills the chapter and stage lists with the game's own names. If Shared.Story cannot be read, plain numbers (the rules are the same)
+task.spawn(function()
+    local defs
+    for _ = 1, 60 do
+        defs = Story.defs()
+        if defs or not App.alive then break end
+        task.wait(0.3)
+    end
+    if not App.alive then return end
+    local ok = defs and pcall(function()
+        Story.count = tonumber(defs.Count) or Story.count
+        Story.per = tonumber(defs.PerChapter) or Story.per
+        local world1 = tonumber(defs.Chapters1) or 9
+        for chapter = 1, math.floor((Story.count - 1) / Story.per) + 1 do
+            local info = type(defs.Chapters) == "table" and defs.Chapters[chapter]
+            local name = type(info) == "table" and info.name and (" " .. tostring(info.name)) or ""
+            local label = chapter <= world1 and ("CHAPTER " .. chapter .. name) or ("WORLD 2-" .. (chapter - world1) .. name)
+            Story.chapterGroup.add(tostring(chapter), label)
+        end
+        for n = 1, Story.count do
+            Story.stageGroup.add(tostring(n), Story.stageText(n))
+        end
+        if type(defs.Diffs) == "table" then
+            for index = 1, 4 do
+                local diffInfo = defs.Diffs[index]
+                if type(diffInfo) == "table" and diffInfo.name then Story.diffNames[index] = tostring(diffInfo.name) end
+            end
+        end
+    end)
+    if not ok then
+        for chapter = 1, math.floor((Story.count - 1) / Story.per) + 1 do
+            Story.chapterGroup.add(tostring(chapter), "CHAPTER " .. chapter)
+        end
+        for n = 1, Story.count do
+            Story.stageGroup.add(tostring(n), Story.chapterOf(n) .. "-" .. ((n - 1) % Story.per + 1))
+        end
+    end
+    Story.stage = math.clamp(Story.stage, 1, Story.count) -- a saved stage the game no longer has
+    Story.pickerReady = true
+    Story.syncPicker()
+end)
 Story.group = chipGroup("After each stage", {}, { Story.mode }, 1, function(list)
     if list[1] then Story.mode = list[1] end
 end)
-Story.group.add("repeat", "Repeat the same stage")
+Story.group.add("repeat", "Replay the same stage")
 Story.group.add("next", "Go to the next stage")
 Story.status = makeLabel({
-    Parent = row(30),
+    Parent = row(44),
     Size = UDim2.fromScale(1, 1),
     TextSize = 11,
     TextColor3 = C.sub,
@@ -7635,6 +9380,8 @@ local function syncSwitches()
     Ui.claimSwitch.draw(Claim.on)
     Replay.ui.draw(Replay.on) -- REPLAY
     Rush.ui.draw(Rush.on)
+    GBoss.ui.draw(GBoss.on) -- GUILD
+    WBoss.ui.draw(WBoss.on) -- WORLD
     Elem.ui.draw(Elem.on) -- ELEM
     Elem.keysUi.draw(Elem.useKeys)
     Resume.ui.draw(Resume.on)
@@ -7659,7 +9406,7 @@ local function syncSwitches()
     Tabs.mark(3, Food.cook or Food.eat)
     Tabs.mark(4, Hook.gemsOn or Hook.gearOn)
     Tabs.mark(5, Trade.send or Trade.accept)
-    Tabs.mark(6, Rush.on or Raid.on or Story.on or Elem.on)
+    Tabs.mark(6, Rush.on or Raid.on or Story.on or Elem.on or GBoss.on or WBoss.on)
     Tabs.mark(7, Crest.on or Reforge.on)
 end
 
@@ -7771,23 +9518,20 @@ function Ui.refreshTrade()
     if picker.owned and os.clock() - picker.drawnAt > 5 then
         pcall(Ui.drawResults) -- the bag changes (trades, summons) and may load late: "Owned only" stays current
     end
-    local state = Trade.targetState
-    if state == "ok" then
-        local inServer = Players:GetPlayerByUserId(Trade.targetId) ~= nil
-        setText(Ui.tradeTargetValue, string.format("%s  ·  %s", tostring(Trade.targetName), inServer and "in this server" or "not in this server"), inServer and C.on or C.warn)
-    elseif state == "checking" then
-        setText(Ui.tradeTargetValue, "checking...", C.sub)
-    elseif state == "not found" then
-        setText(Ui.tradeTargetValue, "username not found", C.warn)
-    elseif state == "you" then
-        setText(Ui.tradeTargetValue, "that is your own account", C.warn)
+    pcall(Ui.tradeSendList.draw) -- the bars follow the lists (a change by another clone) and the players of the server
+    pcall(Ui.tradeAcceptList.draw)
+    if Trade.listNote ~= Ui.lastListNote then
+        Ui.lastListNote, Ui.listNoteAt = Trade.listNote, os.clock()
+    end
+    if Trade.listNote ~= "" and os.clock() - (Ui.listNoteAt or 0) < 8 then -- a message stays for 8 s, then the counts are back
+        setText(Ui.tradeListValue, Trade.listNote, C.text)
     else
-        setText(Ui.tradeTargetValue, "-", C.sub)
+        setText(Ui.tradeListValue, string.format("send %d  ·  accept %d", #Trade.lists.send, #Trade.lists.accept), C.sub)
     end
     setText(Ui.tradePickedValue, tostring(#Trade.selectedList()))
     local room = Trade.room
     if room then
-        local mine = Trade.partnerIsTarget(room)
+        local mine = Trade.partnerAllowed(room)
         setText(Ui.tradeStateValue, mine and ("Trading with " .. tostring(room.partner)) or "Another trade: ignored", mine and C.on or C.sub)
     elseif Trade.send or Trade.accept then
         setText(Ui.tradeStateValue, "Waiting", C.on)
@@ -7807,6 +9551,8 @@ end
 
 function Ui.refreshModes()
     setText(Rush.status, Rush.statusText())
+    setText(GBoss.status, GBoss.statusText()) -- GUILD
+    setText(WBoss.status, WBoss.statusText()) -- WORLD
     setText(Elem.status, Elem.statusText()) -- ELEM
     setText(Raid.status, Raid.statusText())
     setText(Story.status, Story.statusText())
@@ -7884,6 +9630,18 @@ connect(Rush.ui.hit.Activated, function()
     refresh()
 end)
 
+connect(GBoss.ui.hit.Activated, function() -- GUILD
+    GBoss.setOn(not GBoss.on)
+    syncSwitches()
+    refresh()
+end)
+
+connect(WBoss.ui.hit.Activated, function() -- WORLD
+    WBoss.setOn(not WBoss.on)
+    syncSwitches()
+    refresh()
+end)
+
 connect(Elem.ui.hit.Activated, function() -- ELEM
     Elem.setOn(not Elem.on)
     syncSwitches()
@@ -7902,7 +9660,14 @@ connect(Resume.ui.hit.Activated, function()
 end)
 
 connect(Raid.ui.hit.Activated, function()
-    Raid.setOn(not Raid.on)
+    if Group.role == "none" then
+        -- this account skips Raid: the switch would only change what the OTHER accounts load from the shared file
+        Raid.last = "No Raid on this account: pick another Role below to use the switch"
+        syncSwitches()
+        refresh()
+        return
+    end
+    Raid.setOn(not Raid.want)
     syncSwitches()
     refresh()
 end)
@@ -8053,6 +9818,7 @@ function App.Unload()
     if not App.alive then return end
     pcall(Save.flush) -- first, while the switches still show what you picked
     pcall(Elem.flush) -- ELEM
+    pcall(Story.flush) -- STORY
     App.alive = false
     if App.StopDrag then
         App.StopDrag()
@@ -8300,8 +10066,14 @@ task.spawn(Crest.populate) -- fills the crest list the same way
 task.spawn(Raid.populate) -- and the raid boss list
 task.spawn(Elem.populate) -- ELEM: and the Elemental Rush boss list
 pcall(Modes.syncInfinite) -- keeps the Infinite Waves team slot, only when it is not "Current"
+if pick(Saved and Saved.worldBoss, false) then -- WORLD
+    WBoss.setOn(true)
+end
 if pick(Saved and Saved.rush, false) then
     Rush.setOn(true)
+end
+if pick(Saved and Saved.guildBoss, false) then -- GUILD
+    GBoss.setOn(true)
 end
 if pick(Elem.savedOn, CONFIG.ElemAutoStart) then -- ELEM
     Elem.setOn(true)
@@ -8309,7 +10081,7 @@ end
 if pick(Saved and Saved.raid, false) then
     Raid.setOn(true)
 end
-if pick(Saved and Saved.storyReplay, false) then
+if pick(Story.savedOn, false) then -- STORY: this account's own switch
     Story.setOn(true)
 end
 if pick(Saved and Saved.crest, false) then
@@ -8351,6 +10123,7 @@ pcall(refresh)
 -- from here on, any change to a switch or a pick is written to the file within ~2 seconds
 Save.arm()
 Elem.arm() -- ELEM
+Story.arm() -- STORY
 if Save.active then
     startLoop("save", function(isAlive)
         while isAlive() do
@@ -8358,6 +10131,7 @@ if Save.active then
             if isAlive() then
                 pcall(Save.flush)
                 pcall(Elem.flush) -- ELEM
+                pcall(Story.flush) -- STORY
             end
         end
     end)
