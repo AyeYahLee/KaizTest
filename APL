@@ -1,4 +1,4 @@
--- AntiAfk + AutoSummon | BUILD 2026-12-30d (+ Auto claim: daily VIP XP, claimed only when the game says it is ready) | Raid role "No Raid" (this account skips Raid, the others keep going) | Auto Story: plays the stage you pick (chapter, stage, difficulty from the game's own Shared.Story), then replays it or goes on | Auto Trade: separate Send / Accept player lists (shared by every clone) | Auto Guild Boss + Auto World Boss + one priority order for every fighting mode (see Prio)
+-- AntiAfk + AutoSummon | BUILD 2026-12-30c | Raid role "No Raid" (this account skips Raid, the others keep going) | Auto Story: plays the stage you pick (chapter, stage, difficulty from the game's own Shared.Story), then replays it or goes on | Auto Trade: separate Send / Accept player lists (shared by every clone) | Auto Guild Boss + Auto World Boss + one priority order for every fighting mode (see Prio)
 -- Priority when several are on: 1 World Boss, 2 Boss Rush, 3 Guild Boss, 4 Elemental Rush, 5 Raid, 6 everything else. Guild Boss and World Boss
 -- use the shared team slots and the shared settings file like every other mode. Elemental Rush and Auto Story are the per-account ones.
 -- (build 2026-12-27f: Auto Elemental Rush (one boss, own team slot) + Infinite slot kept | its settings are saved per account
@@ -161,7 +161,6 @@ local CONFIG = {
     ClaimTimeout = 15,                   -- seconds to wait for the server to answer a claim
     ClaimOffline = true,                 -- also claim the offline reward after joining (tries up to 3 times)
     ClaimGroup = true,                   -- also try the one-time group reward once per session
-    ClaimVip = true,                     -- also claim the daily VIP XP (the CLAIM +75 VIP XP button in the Shop; needs the VIP pass)
     ReplayAutoStart = false,             -- REPLAY: Auto Play Again on when the script starts (first run only, see SaveSettings)
     ElemAutoStart = false,               -- ELEM: Auto Elemental Rush on when the script starts (first run only, per account)
     ElemUseKeys = true,                  -- ELEM: after the free wins are used, spend Elemental Keys (1 per WIN) (first run only)
@@ -1182,18 +1181,6 @@ function Claim.try(label, key, ...)
     return false
 end
 
--- Shared.CrownTrack (the VIP track rules), loaded once in the background. returns (loaded, module)
-function Claim.track()
-    if Game.crownState == nil then
-        Game.crownState = "loading"
-        task.spawn(function()
-            Game.CrownTrack = requireGame("Shared.CrownTrack")
-            Game.crownState = "done"
-        end)
-    end
-    return Game.crownState == "done", Game.CrownTrack
-end
-
 -- one check. returns seconds to wait
 function Claim.check(isAlive)
     if Game.metaReady and not Game.Meta then
@@ -1281,41 +1268,11 @@ function Claim.check(isAlive)
         end
     end
 
-    -- the daily VIP XP (the Shop's CLAIM +75 VIP XP button), read from the game's own CrownUI / Shared.CrownTrack:
-    -- the button says CLAIM when CrownTrack.DailyAmount(crownXP, passOwn, crownClaimDay, day) is above 0 (0 = CLAIMED today,
-    -- VIP REQUIRED or MAX) and a tap sends ClaimDailyVipXP:InvokeServer(). Same test here, so the server is only called when it is ready
-    local vipSoon = false
-    if isAlive() and CONFIG.ClaimVip ~= false and os.clock() >= (Claim.blocked.vip or 0) then
-        local loaded, track = Claim.track()
-        if not loaded then
-            vipSoon = true -- the game's CrownTrack module is still loading: look again in a moment
-        else
-            local okAmount, amount = pcall(track.DailyAmount, data.crownXP, data.passOwn, data.crownClaimDay, data.day)
-            amount = okAmount and tonumber(amount) or 0
-            if amount > 0 then
-                local remote = Net.get("ClaimDailyVipXP") or ReplicatedStorage:FindFirstChild("ClaimDailyVipXP", true)
-                local result = remote and remote:IsA("RemoteFunction") and Net.invoke(remote, math.max(5, tonumber(CONFIG.ClaimTimeout) or 15))
-                if type(result) == "table" and result.ok == true then
-                    Claim.total = Claim.total + 1
-                    Claim.lastWhat, Claim.lastAt = "Daily VIP XP", os.clock()
-                    Claim.last = "Claimed Daily VIP XP (+" .. formatNumber(amount) .. ")"
-                    claimed = true
-                    Claim.blocked.vip = os.clock() + 30 -- time for the game's data to catch up
-                else
-                    Claim.blocked.vip = os.clock() + 300 -- refused or no answer: not again for 5 minutes
-                end
-            end
-        end
-    end
-
     if claimed then
         return 6 -- look again soon: one claim can unlock the next
     end
     if not (flags.daily or flags.missions or flags.milestones or flags.index) then
         Claim.last = "Nothing to claim"
-    end
-    if vipSoon then
-        return 3
     end
     return math.max(10, tonumber(CONFIG.ClaimEvery) or 30)
 end
@@ -7600,7 +7557,8 @@ local WIDTH = math.max(240, math.min(300, viewport.X - 20))
 local HEIGHT = math.max(180, math.min(460, viewport.Y - 70))
 local BAR_H = 36
 local TAB_H = 32
-local TAB_NAMES = { "Main", "Summon", "Food", "Discord", "Trade", "Modes", "Gear" }
+local TAB_NAMES = { "Main", "Summon", "Food", "Discord", "Trade", "Modes", "Gear", "Auction" }
+local TAB_W = 66 -- every tab is this wide; the strip scrolls sideways when they do not all fit
 local BUBBLE_SIZE = 44 -- the floating circle shown while the window is minimized
 local BUBBLE_IMAGE = "rbxassetid://116635124203075" -- picture on the floating circle (auto clicker icon)
 
@@ -7728,10 +7686,23 @@ new("Frame", { -- divider under the tab names
     BackgroundColor3 = C.stroke,
     BorderSizePixel = 0,
 })
-local tabLine = new("Frame", { -- the green line under the open tab
+-- the tabs sit in a sideways scroller: same width each, swipe (or use the thin bar) to reach all of them
+local tabScroll = new("ScrollingFrame", {
     Parent = tabBar,
-    Position = UDim2.new(0, 8, 1, -3),
-    Size = UDim2.new(1 / #TAB_NAMES, -16, 0, 2),
+    Size = UDim2.new(1, 0, 1, 0),
+    BackgroundTransparency = 1,
+    BorderSizePixel = 0,
+    ScrollBarThickness = 3,
+    ScrollBarImageColor3 = C.stroke,
+    CanvasSize = UDim2.fromOffset(TAB_W * #TAB_NAMES, 0),
+    ScrollingDirection = Enum.ScrollingDirection.X,
+    ElasticBehavior = Enum.ElasticBehavior.Never,
+    ZIndex = 1,
+})
+local tabLine = new("Frame", { -- the green line under the open tab
+    Parent = tabScroll,
+    Position = UDim2.fromOffset(8, TAB_H - 7),
+    Size = UDim2.fromOffset(TAB_W - 16, 2),
     BackgroundColor3 = C.on,
     BorderSizePixel = 0,
     ZIndex = 2,
@@ -7741,6 +7712,24 @@ new("UICorner", { Parent = tabLine, CornerRadius = UDim.new(1, 0) })
 -- Tabs.list[i] = { button, mark, page = { frame, order } }. Only the open page is visible.
 local Tabs = { list = {}, active = 0, onSelect = nil }
 
+-- scrolls the strip just far enough that the open tab is fully visible
+function Tabs.reveal(index)
+    local viewWidth = tabScroll.AbsoluteSize.X
+    if viewWidth <= 0 then return end
+    local left, right = (index - 1) * TAB_W, index * TAB_W
+    local current = tabScroll.CanvasPosition.X
+    local target = current
+    if left - 8 < current then
+        target = left - 8
+    elseif right + 8 > current + viewWidth then
+        target = right + 8 - viewWidth
+    end
+    target = math.clamp(target, 0, math.max(0, TAB_W * #TAB_NAMES - viewWidth))
+    if math.abs(target - current) > 1 then
+        tween(tabScroll, { CanvasPosition = Vector2.new(target, 0) }, 0.2)
+    end
+end
+
 function Tabs.select(index)
     if Tabs.active == index or not Tabs.list[index] then return end
     Tabs.active = index
@@ -7749,7 +7738,8 @@ function Tabs.select(index)
         tab.page.frame.Visible = open
         tab.button.TextColor3 = open and C.text or C.sub
     end
-    tween(tabLine, { Position = UDim2.new((index - 1) / #TAB_NAMES, 8, 1, -3) }, 0.18)
+    tween(tabLine, { Position = UDim2.fromOffset((index - 1) * TAB_W + 8, TAB_H - 7) }, 0.18)
+    Tabs.reveal(index)
     if Tabs.onSelect then
         Tabs.onSelect()
     end
@@ -7768,13 +7758,13 @@ local cur -- the page that row() adds to (set with usePage)
 
 for index, name in ipairs(TAB_NAMES) do
     local button = new("TextButton", {
-        Parent = tabBar,
-        Position = UDim2.fromScale((index - 1) / #TAB_NAMES, 0),
-        Size = UDim2.new(1 / #TAB_NAMES, 0, 1, -1),
+        Parent = tabScroll,
+        Position = UDim2.fromOffset((index - 1) * TAB_W, 0),
+        Size = UDim2.fromOffset(TAB_W, TAB_H - 4),
         BackgroundTransparency = 1,
         AutoButtonColor = false,
         Font = Enum.Font.GothamBold,
-        TextSize = #TAB_NAMES > 6 and 11 or 12, -- seven tabs on a phone: a little smaller
+        TextSize = 12,
         TextColor3 = C.sub,
         Text = name,
     })
@@ -8179,11 +8169,1208 @@ local function numberRow(title, initial, onCommit)
     return box
 end
 
+--========================--
+-- Auto Auction (Exchange) --
+--========================--
+-- Buys and sells through the game's own Exchange (the order book behind the EXCHANGE button).
+-- Everything here was read from the game's own scripts (ExchangeUI, ExchangeItems, ExchangeContract):
+--   Exchange/Guide   (itemKey, grade, level) -> ok, { Bid, Ask, Recent, ForSale, Listed }
+--   Exchange/Place   ({ Side, ItemKey, Qty, Price, CopyId?, MinGrade?, MinLevel? }) -> ok, offer | false, message
+--   Exchange/Cancel  (offerId)      Exchange/Collect (offerId)      Exchange/Refresh ()
+-- My own offers, slots, tax and fees are replicated in the player data (data.exchange), so reading them costs nothing.
+-- Bid = the highest buy offer. Ask = the lowest sell price. A sell at or under the Bid sells at once, a buy at or
+-- over the Ask buys at once. There is no "edit": a new price is Cancel -> Collect -> Place.
+--
+-- PER ACCOUNT: the settings live in AntiAfkExchange_<UserId>.json (the account that runs the script, never the device).
+-- Nothing is shared between clones. Each account reads only its own data.exchange, gems and bag.
+--
+-- CHEAP: one loop, started only while Auto Sell or Auto Buy is on and stopped when both are off. A check costs at most
+-- GUIDES_PER_STEP market calls and ACTIONS_PER_STEP offer calls, once every "Check every" seconds (15 or more).
+-- The market answers are cached, my offers come from local data, and nothing is polled while nothing needs a price.
+local Xchg = {
+    sellOn = false, buyOn = false,
+    mode = "smart",     -- smart | instant | resting
+    maxDiff = 10000,    -- the biggest undercut / overbid in gems
+    interval = 30,      -- seconds between two checks (15 or more)
+    reserve = 0,        -- gems that Auto Buy never touches
+    sell = {},          -- { { key, floor, keep } }   floor 0 = automatic (90% of the recent average)
+    buy = {},           -- { { key, ceil, target, got, grade, level } }   ceil 0 = automatic (the recent average)
+    state = "Off", detail = "",
+    stats = { placed = 0, cancelled = 0, collected = 0 },
+    -- runtime only (never saved)
+    markets = {}, marketCount = 0, infos = {},
+    holdUntil = {}, fails = {}, touched = {}, seen = {}, reprices = {}, cells = {}, counted = {},
+    allowLeft = {}, guidesLeft = 0, actionsLeft = 0, free = 0, lastGuideAt = 0, refreshedAt = 0, pauseUntil = 0,
+    running = false, stepping = false, token = nil, isAlive = nil,
+    acted = nil, errored = nil, waitReason = nil,
+    -- tuning
+    STEP_PCT = 0.005,      -- undercut / overbid: 0.5% of the price to beat (never more than "Max price difference")
+    MIN_GAP_PCT = 0.0025,  -- a new price must be 0.25% better before an offer is replaced
+    MIN_AGE = 90,          -- seconds an offer must have been open before it is replaced
+    MAX_REPRICES = 6,      -- per item per hour
+    FAST_AGE = 15,         -- a BUY that only has to move up to the lowest seller may move after this many seconds
+    MAX_REPRICES_FAST = 30,-- ... and that many times an hour (buying is free of fees, and every move buys something)
+    FEE_RATIO = 0.03,      -- a sell whose listing fee is above 3% of its price is never replaced
+    GUIDE_GAP = 1.2,       -- seconds between two market calls (the game's own screen waits 0.55)
+    GUIDES_PER_STEP = 6, ACTIONS_PER_STEP = 4, MAX_ENTRIES = 20,
+    MAX_PRICE = 1000000000000, MAX_QTY = 10000,
+    DEFAULT_MAX_GRADE = 3, -- grade A (D C B A S X): S and X are never sold until you raise it
+}
+Xchg.file = "AntiAfkExchange_" .. tostring(Player.UserId) .. ".json"
+Xchg.backup = "AntiAfkExchange_" .. tostring(Player.UserId) .. ".bak.json"
+
+function Xchg.whole(value, low, high, fallback)
+    local n = tonumber(value)
+    if not n or n ~= n then return fallback end
+    return math.clamp(math.floor(n), low, high)
+end
+
+function Xchg.setState(state, detail)
+    Xchg.state = state
+    Xchg.detail = detail or ""
+end
+
+function Xchg.alive()
+    return App.alive and Xchg.isAlive ~= nil and Xchg.isAlive() and (Xchg.sellOn or Xchg.buyOn)
+end
+
+--------------------------------------------------------------------------------------------------
+-- saving (one file per account, written only when something changed)
+--------------------------------------------------------------------------------------------------
+function Xchg.cleanEntry(raw, side)
+    if type(raw) ~= "table" or type(raw.key) ~= "string" or raw.key == "" or #raw.key > 64 then return nil end
+    local entry = { key = raw.key }
+    if side == "sell" then
+        entry.floor = Xchg.whole(raw.floor, 0, Xchg.MAX_PRICE, 0)
+        entry.keep = Xchg.whole(raw.keep, 0, Xchg.MAX_QTY, 0)
+        entry.maxGrade = Xchg.whole(raw.maxGrade, 0, 9, Xchg.DEFAULT_MAX_GRADE) -- copies above this grade are never sold
+    else
+        entry.ceil = Xchg.whole(raw.ceil, 0, Xchg.MAX_PRICE, 0)
+        entry.target = Xchg.whole(raw.target, 0, Xchg.MAX_QTY, 1)
+        entry.got = Xchg.whole(raw.got, 0, 1000000000, 0)
+        entry.grade = Xchg.whole(raw.grade, 0, 9, 0)
+        entry.level = Xchg.whole(raw.level, 0, 99, 0)
+    end
+    return entry
+end
+
+function Xchg.hasEntry(list, key)
+    for _, entry in ipairs(list) do
+        if entry.key == key then return true end
+    end
+    return false
+end
+
+function Xchg.signature()
+    local parts = { tostring(Xchg.sellOn), tostring(Xchg.buyOn), Xchg.mode, tostring(Xchg.maxDiff),
+        tostring(Xchg.interval), tostring(Xchg.reserve) }
+    for _, e in ipairs(Xchg.sell) do
+        parts[#parts + 1] = "s" .. e.key .. "," .. e.floor .. "," .. e.keep .. "," .. e.maxGrade
+    end
+    for _, e in ipairs(Xchg.buy) do
+        parts[#parts + 1] = "b" .. e.key .. "," .. e.ceil .. "," .. e.target .. "," .. e.got .. "," .. e.grade .. "," .. e.level
+    end
+    return table.concat(parts, "|")
+end
+
+function Xchg.applySaved()
+    local raw = Elem.readFile(Xchg.file) or Elem.readFile(Xchg.backup) -- only this account's own file
+    if not raw then return end
+    if raw.mode == "smart" or raw.mode == "instant" or raw.mode == "resting" then Xchg.mode = raw.mode end
+    Xchg.maxDiff = Xchg.whole(raw.maxDiff, 1, 1000000000, Xchg.maxDiff)
+    Xchg.interval = Xchg.whole(raw.interval, 15, 600, Xchg.interval)
+    Xchg.reserve = Xchg.whole(raw.reserve, 0, Xchg.MAX_PRICE, 0)
+    for _, side in ipairs({ "sell", "buy" }) do
+        local list = type(raw[side]) == "table" and raw[side] or {}
+        for _, item in ipairs(list) do
+            if #Xchg[side] >= Xchg.MAX_ENTRIES then break end
+            local entry = Xchg.cleanEntry(item, side)
+            if entry and not Xchg.hasEntry(Xchg[side], entry.key) then
+                table.insert(Xchg[side], entry)
+            end
+        end
+    end
+    Xchg.savedSell, Xchg.savedBuy = raw.sellOn == true, raw.buyOn == true
+end
+
+function Xchg.arm()
+    Xchg.baseline = Xchg.signature()
+    Xchg.armed = true
+end
+
+function Xchg.flush()
+    if not (Save.active and Xchg.armed) or Xchg.saveFailed then return end
+    local signature = Xchg.signature()
+    if signature == Xchg.baseline then return end
+    local sell, buy = {}, {}
+    for _, e in ipairs(Xchg.sell) do
+        sell[#sell + 1] = { key = e.key, floor = e.floor, keep = e.keep, maxGrade = e.maxGrade }
+    end
+    for _, e in ipairs(Xchg.buy) do
+        buy[#buy + 1] = { key = e.key, ceil = e.ceil, target = e.target, got = e.got, grade = e.grade, level = e.level }
+    end
+    local okEncode, text = pcall(function()
+        return HttpService:JSONEncode({
+            version = 1, userId = Player.UserId,
+            sellOn = Xchg.sellOn, buyOn = Xchg.buyOn, mode = Xchg.mode,
+            maxDiff = Xchg.maxDiff, interval = Xchg.interval, reserve = Xchg.reserve,
+            sell = sell, buy = buy,
+        })
+    end)
+    if okEncode and pcall(writefile, Xchg.file, text) then
+        pcall(writefile, Xchg.backup, text)
+        Xchg.baseline = signature
+    else
+        Xchg.saveFailed = true -- stop trying instead of failing again every 2 seconds
+    end
+end
+
+--------------------------------------------------------------------------------------------------
+-- the game's own modules and data (loaded the first time the feature is switched on)
+--------------------------------------------------------------------------------------------------
+function Xchg.modules()
+    if Xchg.items then return true end
+    local items = requireGame("Shared.ExchangeItems")
+    local auction = requireGame("Shared.Auction")
+    local contract = requireGame("Shared.ExchangeContract")
+    local pets = Game.Pets or requireGame("Shared.Pets")
+    if type(items) ~= "table" or type(auction) ~= "table" or type(contract) ~= "table" or type(pets) ~= "table" then
+        return false
+    end
+    Xchg.auction, Xchg.contract, Xchg.pets = auction, contract, pets
+    local clock = requireGame("Shared.ServerClock") -- the clock the Exchange's times are measured against
+    Xchg.clock = (type(clock) == "table" and type(clock.Now) == "function") and clock or false
+    Xchg.items = items
+    return true
+end
+
+-- server time in seconds, like the game's own screen (Shared.ServerClock.Now); never yields, safe to call every second
+function Xchg.serverNow()
+    if Xchg.clock then
+        local ok, now = pcall(Xchg.clock.Now)
+        if ok and tonumber(now) then return now end
+    end
+    return workspace:GetServerTimeNow()
+end
+
+-- "45M" or "2H 10M", the way the game writes it (never less than 1M)
+function Xchg.timeText(seconds)
+    local minutes = math.max(1, math.ceil((tonumber(seconds) or 0) / 60))
+    if minutes < 60 then return minutes .. "M" end
+    local hours, rest = math.floor(minutes / 60), minutes % 60
+    return rest == 0 and (hours .. "H") or (hours .. "H " .. rest .. "M")
+end
+
+-- The BUY LIMIT of one item's group, read exactly like the game's own BUY screen reads it (nothing is assumed here):
+--   ex.GroupLimits[group] = units a group allows per window     ex.LimitHours = the length of that window
+--   ex.Limits[group] = { Limit, Used, NextAtMs, NextQty }       what this account has used, and when units free up
+-- The window rolls: every unit bought frees up again LimitHours after it was bought (NextQty units at NextAtMs).
+-- A group is a rarity class, not one item ("pet-rare" covers every rare pet), so all its items share one allowance.
+-- Returns nil when the group has no limit.
+function Xchg.allowance(ex, info)
+    if not (type(ex) == "table" and info and info.Group) then return nil end
+    local group = info.Group
+    local used = type(ex.Limits) == "table" and ex.Limits[group] or nil
+    local base = type(ex.GroupLimits) == "table" and tonumber(ex.GroupLimits[group]) or nil
+    local limit, spent, nextAt, nextQty
+    if type(used) == "table" then
+        limit, spent = tonumber(used.Limit), tonumber(used.Used) or 0
+        nextAt, nextQty = tonumber(used.NextAtMs), tonumber(used.NextQty)
+    else
+        limit, spent = base, 0
+    end
+    if not limit then return nil end
+    local secs = nextAt and math.max(0, math.ceil(nextAt / 1000 - Xchg.serverNow())) or nil
+    return { group = group, limit = limit, used = spent, remaining = math.max(0, limit - spent),
+        nextQty = nextQty, secs = secs, hours = tonumber(ex.LimitHours) }
+end
+
+-- the game shows a "pending" offer as open once its start time has passed (its Status can lag behind)
+function Xchg.openNow(offer)
+    if offer.Status == "open" then return true end
+    local at = tonumber(offer.ActiveAtMs)
+    return offer.Status == "pending" and at ~= nil and at <= Xchg.serverNow() * 1000
+end
+
+function Xchg.exchangeState(data)
+    local ex = data.exchange
+    if type(ex) == "table" then return ex end
+    -- fallback: the game's own screen reads it through Client.State
+    if Xchg.stateField == nil then
+        Xchg.stateField = false
+        local state = requireGame("Client.State")
+        if type(state) == "table" and type(state.Field) == "function" then
+            local okField, field = pcall(state.Field, "exchange")
+            if okField and field then Xchg.stateField = field end -- made once, never again
+        end
+    end
+    if Xchg.stateField then
+        local okRead, value = pcall(Xchg.stateField)
+        if okRead and type(value) == "table" then return value end
+    end
+    return nil
+end
+
+function Xchg.read()
+    local data = Data.get()
+    if type(data) ~= "table" then return nil, nil end
+    return data, Xchg.exchangeState(data)
+end
+
+function Xchg.offersOf(ex)
+    return type(ex.Offers) == "table" and ex.Offers or {}
+end
+
+function Xchg.info(key)
+    local cached = Xchg.infos[key]
+    if cached ~= nil then return cached or nil end
+    if not Xchg.items then return nil end -- modules not loaded yet: do not remember "unknown"
+    local info = nil
+    local ok, parsed = pcall(Xchg.items.Parse, key)
+    if ok and type(parsed) == "table" then info = parsed end
+    Xchg.infos[key] = info or false
+    return info
+end
+
+function Xchg.nameOf(key)
+    local info = Xchg.info(key)
+    return info and tostring(info.Name) or tostring(key)
+end
+
+function Xchg.entryFor(side, key)
+    local list = side == "sell" and Xchg.sell or Xchg.buy
+    for _, entry in ipairs(list) do
+        if entry.key == key then return entry end
+    end
+    return nil
+end
+
+function Xchg.fmt(value)
+    return formatNumber(value)
+end
+
+function Xchg.gradeList(info)
+    local contract = Xchg.contract
+    if not (contract and info) then return nil end
+    return info.Type == "gear" and contract.GEAR_GRADES or contract.PET_GRADES
+end
+
+--------------------------------------------------------------------------------------------------
+-- server calls
+--------------------------------------------------------------------------------------------------
+-- the game's Exchange remotes answer (ok, data-or-message), so Net.invoke (which keeps one value) cannot be used.
+-- Same timeout and "server is not answering" guard as Net.invoke.
+function Xchg.call(name, ...)
+    if Net.hung >= 3 then
+        if os.clock() - Net.hungAt < 120 then return false, "server is not answering" end
+        Net.hung = 2
+    end
+    local remote = Net.get(name)
+    if not (remote and remote:IsA("RemoteFunction")) then return false, "missing " .. name end
+    local args = table.pack(...)
+    local finished, timedOut = false, false
+    local packed = nil
+    task.spawn(function()
+        packed = table.pack(pcall(remote.InvokeServer, remote, table.unpack(args, 1, args.n)))
+        finished = true
+        if timedOut then Net.hung = math.max(0, Net.hung - 1) end
+    end)
+    local startedAt = os.clock()
+    while not finished and App.alive and os.clock() - startedAt < 12 do
+        task.wait(0.1)
+    end
+    if not finished then
+        timedOut = true
+        Net.hung = Net.hung + 1
+        Net.hungAt = os.clock()
+        return false, App.alive and "server did not answer" or "unloaded"
+    end
+    if not packed[1] then return false, tostring(packed[2]) end
+    return packed[2] == true, packed[3]
+end
+
+-- the market of one item (and grade / level cell): cached, spaced out, and limited per check
+function Xchg.getMarket(key, grade, level)
+    local id = key .. "#" .. grade .. ":" .. level
+    local hit = Xchg.markets[id]
+    local now = os.clock()
+    if hit and now - hit.at < math.max(10, Xchg.interval - 2) then return hit.value end
+    local usable = hit and now - hit.at < Xchg.interval * 3 and hit.value or nil
+    if Xchg.guidesLeft <= 0 or not Xchg.alive() then return usable end
+    Xchg.guidesLeft = Xchg.guidesLeft - 1
+    local wait = Xchg.GUIDE_GAP - (now - Xchg.lastGuideAt)
+    if wait > 0 then task.wait(wait) end
+    Xchg.lastGuideAt = os.clock()
+    local ok, value = Xchg.call("Exchange/Guide", key, grade, level)
+    if ok and type(value) == "table" then
+        if not hit then
+            Xchg.marketCount = Xchg.marketCount + 1
+            if Xchg.marketCount > 80 then Xchg.markets, Xchg.marketCount = {}, 1 end
+        end
+        Xchg.markets[id] = { at = os.clock(), value = value }
+        return value
+    end
+    return usable
+end
+
+--------------------------------------------------------------------------------------------------
+-- pricing
+--------------------------------------------------------------------------------------------------
+-- the step under / over the price to beat: a small share of it, never more than "Max price difference", at least 1
+function Xchg.stepFor(reference)
+    local cap = math.max(1, math.floor(Xchg.maxDiff))
+    local step = math.ceil((tonumber(reference) or 0) * Xchg.STEP_PCT)
+    return math.clamp(step, 1, cap)
+end
+
+function Xchg.floorFor(entry, m)
+    if entry.floor > 0 then return entry.floor end
+    local recent = tonumber(m and m.Recent)
+    if recent and recent > 0 then return math.max(1, math.floor(recent * 0.9)) end
+    return nil
+end
+
+function Xchg.ceilFor(entry, m)
+    if entry.ceil > 0 then return entry.ceil end
+    local recent = tonumber(m and m.Recent)
+    if recent and recent > 0 then return math.max(1, math.floor(recent)) end
+    return nil
+end
+
+-- What price should a SELL be at? Returns price, why. price = nil means "do not list / leave it" and why says so.
+--   own = the price of my offer that is already open (nil when I am about to list)
+-- Instant: the best buyer (Bid) pays at least my minimum -> sell exactly at the Bid (anything lower only gives gems away).
+-- Resting: nobody pays my minimum -> undercut the cheapest seller (Ask) a little, never under my minimum.
+function Xchg.sellTarget(m, floorPrice, own)
+    local bid, ask = tonumber(m.Bid), tonumber(m.Ask)
+    local mode = Xchg.mode
+    local leading = false
+    if own and (not ask or ask >= own) then
+        ask = nil -- the cheapest seller is me (or nobody is below me)
+        leading = true
+    end
+    if mode ~= "resting" and bid and bid >= floorPrice then
+        return math.min(bid, Xchg.MAX_PRICE), "instant"
+    end
+    if mode == "instant" then return nil, "no buyer at your minimum" end
+    if leading then return nil, "leading" end
+    local price
+    if ask then
+        price = ask - Xchg.stepFor(ask)
+    else
+        local recent = tonumber(m.Recent)
+        price = math.max(floorPrice, recent or floorPrice) -- nobody sells it: ask the recent average
+    end
+    price = math.max(price, floorPrice)
+    if bid and price <= bid then price = bid + 1 end -- resting must never cross by accident
+    return math.min(math.floor(price), Xchg.MAX_PRICE), "resting"
+end
+
+-- What price should a BUY be at? Same idea from the other side.
+function Xchg.buyTarget(m, ceiling, own)
+    local bid, ask = tonumber(m.Bid), tonumber(m.Ask)
+    local mode = Xchg.mode
+    local leading = false
+    if own and (not bid or bid <= own) then
+        bid = nil -- the best buyer is me (or nobody is above me)
+        leading = true
+    end
+    if mode ~= "resting" and ask and ask <= ceiling then
+        return math.max(1, math.floor(ask)), "instant"
+    end
+    if mode == "instant" then return nil, "no seller under your maximum" end
+    if leading then return nil, "leading" end
+    if bid and bid >= ceiling then return nil, "buyers already pay your maximum" end
+    local price
+    if bid then
+        price = bid + Xchg.stepFor(bid)
+    else
+        local base = math.min(tonumber(m.Recent) or ceiling, ceiling)
+        price = math.floor(base * 0.95)
+    end
+    price = math.min(price, ceiling)
+    if ask and price >= ask then price = ask - 1 end -- resting must never cross by accident
+    if price < 1 then return nil, "price too low to bid" end
+    return math.floor(price), "resting"
+end
+
+function Xchg.tax(ex, total)
+    local bps = tonumber(ex and ex.TaxBps) or 1000
+    return math.floor(total * bps / 10000)
+end
+
+function Xchg.sellNet(ex, info, qty, price)
+    local total = price * qty
+    local fee = 0
+    if ex and type(ex.Fees) == "table" and Xchg.items and info then
+        local ok, value = pcall(Xchg.items.Fee, info, qty, ex.Fees)
+        if ok and tonumber(value) then fee = value end
+    end
+    return total - Xchg.tax(ex, total) - fee, fee
+end
+
+-- is moving an open offer from `own` to `want` worth a cancel + collect + place?
+-- fast = a buy that only has to rise to the lowest seller's price: it buys something at once, costs no fee and loses no
+-- place in the queue, so it may move sooner, by any amount, and more often than a normal reprice
+function Xchg.worthReplacing(side, own, want, age, key, fee, total, fast)
+    if not want then return false end
+    if side == "sell" and want >= own then return false end -- never raise a sell
+    if side == "buy" and want <= own then return false end  -- never lower a buy
+    local gap = math.abs(want - own)
+    local minGap = fast and 1 or math.max(1, math.ceil(own * Xchg.MIN_GAP_PCT))
+    if gap < minGap then return false end
+    if age < (fast and Xchg.FAST_AGE or Xchg.MIN_AGE) then return false end
+    if side == "sell" and fee > total * Xchg.FEE_RATIO then return false end
+    local now = os.clock()
+    local stamps = Xchg.reprices[key]
+    local fresh = {}
+    if stamps then
+        for _, at in ipairs(stamps) do
+            if now - at < 3600 then fresh[#fresh + 1] = at end
+        end
+    end
+    Xchg.reprices[key] = fresh
+    return #fresh < (fast and Xchg.MAX_REPRICES_FAST or Xchg.MAX_REPRICES)
+end
+
+--------------------------------------------------------------------------------------------------
+-- what is on the Exchange / in the bag
+--------------------------------------------------------------------------------------------------
+-- one pass over my offers: what is live, what each buy item already has coming
+function Xchg.liveSets(ex)
+    local live = { sell = {}, buy = {}, committed = {}, closedFilled = {}, groupCommitted = {}, total = 0, liveCount = 0 }
+    for _, offer in pairs(Xchg.offersOf(ex)) do
+        if type(offer) == "table" then
+            live.total = live.total + 1
+            local key = tostring(offer.ItemKey)
+            local status = offer.Status
+            if status == "open" or status == "pending" or status == "placing" then
+                live.liveCount = live.liveCount + 1
+                if offer.Side == "sell" or offer.Side == "buy" then
+                    live[offer.Side][key] = offer
+                    if offer.Side == "buy" then
+                        live.committed[key] = (live.committed[key] or 0) + (tonumber(offer.Qty) or 0)
+                        local info = Xchg.info(key)
+                        if info and info.Group then -- units this group still has to deliver: they will use up its allowance
+                            local left = math.max(0, (tonumber(offer.Qty) or 0) - (tonumber(offer.Filled) or 0))
+                            live.groupCommitted[info.Group] = (live.groupCommitted[info.Group] or 0) + left
+                        end
+                    end
+                end
+            elseif status == "closed" and offer.Side == "buy" then
+                live.closedFilled[key] = (live.closedFilled[key] or 0) + (tonumber(offer.Filled) or 0)
+            end
+        end
+    end
+    return live
+end
+
+-- everything in the bag that I could put up for the picked sell items
+function Xchg.sellables(data, ex)
+    local items, auction, pets = Xchg.items, Xchg.auction, Xchg.pets
+    local out = {}
+    local wantedGear, wantedPet, stacks = {}, {}, {}
+    for _, entry in ipairs(Xchg.sell) do
+        local info = Xchg.info(entry.key)
+        if info then
+            if info.Kind == "fungible" then
+                stacks[#stacks + 1] = { entry = entry, info = info }
+            elseif info.Type == "gear" then
+                wantedGear[tostring(info.Id)] = true
+            elseif info.Type == "pet" then
+                wantedPet[tostring(info.Id)] = true
+            end
+        end
+    end
+    local byEntry = {}
+    local function addCopy(thing, id, kind)
+        local key = items.KeyOfThing(thing)
+        local entry = key and Xchg.entryFor("sell", key)
+        if not entry then return end
+        local grade, level = items.GradeOf(thing)
+        if not grade then return end
+        local list = byEntry[entry]
+        if not list then
+            list = {}
+            byEntry[entry] = list
+        end
+        list[#list + 1] = { entry = entry, key = key, copyId = id, graded = true, grade = grade, level = level or 0, qty = 1 }
+    end
+    if next(wantedGear) and type(data.gear) == "table" then
+        for id, piece in pairs(data.gear) do
+            if type(piece) == "table" and wantedGear[tostring(piece.t)] then
+                local ok, thing = pcall(auction.Pick, data, { k = "gear", id = id })
+                if ok and type(thing) == "table" then addCopy(thing, id, "gear") end
+            end
+        end
+    end
+    if next(wantedPet) and type(data.petBag) == "table" then
+        for id, raw in pairs(data.petBag) do
+            local kind = type(raw) == "table" and raw.k
+            if type(kind) ~= "string" or wantedPet[kind] then
+                local ok, thing = pcall(auction.Pick, data, { k = "pet", id = id })
+                if ok and type(thing) == "table" then addCopy(thing, id, "pet") end
+            end
+        end
+    end
+    for entry, list in pairs(byEntry) do
+        -- the best copies stay in the bag ("Keep"), the rest are offered, best of them first
+        table.sort(list, function(a, b)
+            if a.grade ~= b.grade then return a.grade > b.grade end
+            if a.level ~= b.level then return a.level > b.level end
+            return tostring(a.copyId) < tostring(b.copyId)
+        end)
+        local cap = entry.maxGrade or 99
+        for index = entry.keep + 1, #list do
+            if list[index].grade <= cap then -- a copy above "Sell up to" stays in the bag, whatever else is set
+                out[#out + 1] = list[index]
+            end
+        end
+    end
+    local limits = type(ex.GroupLimits) == "table" and ex.GroupLimits or {}
+    for _, stack in ipairs(stacks) do
+        local okHave, have = pcall(pets.Eggs, data, stack.info.StackKey)
+        have = okHave and tonumber(have) or 0
+        local limit = tonumber(limits[stack.info.Group]) or math.huge
+        local qty = math.floor(math.min(have - stack.entry.keep, Xchg.MAX_QTY, limit))
+        if qty >= 1 then
+            local okPick, picked = pcall(auction.Pick, data, { k = "stack", id = stack.info.StackKey, n = qty })
+            if okPick and picked then
+                out[#out + 1] = { entry = stack.entry, key = stack.entry.key, graded = false, grade = 0, level = 0, qty = qty }
+            end
+        end
+    end
+    return out
+end
+
+--------------------------------------------------------------------------------------------------
+-- one check
+--------------------------------------------------------------------------------------------------
+function Xchg.act(state, text)
+    Xchg.acted = { state = state, text = text }
+end
+
+function Xchg.pause(seconds, why)
+    Xchg.pauseUntil = os.clock() + seconds
+    Xchg.pauseWhy = why
+end
+
+function Xchg.onFail(holdKey, entry, message)
+    message = tostring(message or "failed")
+    local count = (Xchg.fails[holdKey] or 0) + 1
+    Xchg.fails[holdKey] = count
+    Xchg.holdUntil[holdKey] = os.clock() + math.min(900, 30 * 2 ^ (count - 1)) -- 30s, 1m, 2m ... 15m
+    Xchg.errored = string.sub(message, 1, 70)
+    if entry then entry.note = "error: " .. string.sub(message, 1, 40) end
+    local low = string.lower(message)
+    if string.find(low, "slot", 1, true) then
+        Xchg.pause(60, "no free slot")
+    elseif string.find(low, "gem", 1, true) then
+        Xchg.pause(60, "not enough gems")
+    elseif string.find(low, "answer", 1, true) or string.find(low, "closed", 1, true) or string.find(low, "pause", 1, true) then
+        Xchg.pause(60, string.sub(message, 1, 40))
+    end
+end
+
+function Xchg.blocked(holdKey)
+    local now = os.clock()
+    return now < (Xchg.holdUntil[holdKey] or 0) or now - (Xchg.touched[holdKey] or -1e9) < 25
+end
+
+function Xchg.collectPass()
+    local data, ex = Xchg.read()
+    if not ex then return end
+    local now = os.clock()
+    for _, offer in pairs(Xchg.offersOf(ex)) do
+        if not Xchg.alive() or Xchg.actionsLeft <= 0 then return end
+        if type(offer) == "table" and offer.Status == "closed" and offer.OfferId ~= nil then
+            local side = offer.Side
+            local on = (side == "sell" and Xchg.sellOn) or (side == "buy" and Xchg.buyOn)
+            local entry = on and Xchg.entryFor(side, tostring(offer.ItemKey))
+            local boxItems, boxGems = tonumber(offer.ItemsBox) or 0, tonumber(offer.GemsBox) or 0
+            local id = tostring(offer.OfferId)
+            if entry and (boxItems > 0 or boxGems > 0) and now - (Xchg.touched["c" .. id] or -1e9) > 60 then
+                Xchg.touched["c" .. id] = now
+                Xchg.actionsLeft = Xchg.actionsLeft - 1
+                local ok, result = Xchg.call("Exchange/Collect", offer.OfferId)
+                if ok then
+                    Xchg.stats.collected = Xchg.stats.collected + 1
+                    local filled, qty = tonumber(offer.Filled) or 0, tonumber(offer.Qty) or 0
+                    if side == "buy" and not Xchg.counted[id] then
+                        Xchg.counted[id] = true
+                        entry.got = entry.got + filled
+                    end
+                    local name = Xchg.nameOf(tostring(offer.ItemKey))
+                    local text
+                    if side == "sell" and filled >= qty and qty > 0 then
+                        text = "Sold " .. name .. "  +" .. Xchg.fmt(boxGems) .. " gems"
+                    elseif side == "buy" and filled >= qty and qty > 0 then
+                        text = "Bought " .. filled .. " x " .. name
+                    elseif filled > 0 then
+                        text = "Collected " .. name .. " (" .. filled .. "/" .. qty .. " filled)"
+                    elseif side == "buy" then
+                        text = "bid gems are back"
+                    else
+                        text = name .. " is back in your bag"
+                    end
+                    entry.note = text
+                    if filled > 0 then Xchg.act("Completed", text) end
+                    task.wait(0.6)
+                else
+                    Xchg.onFail("c" .. id, entry, result)
+                end
+            end
+        end
+    end
+end
+
+-- the grade / level cell an open offer belongs to (nil = unknown: leave that offer alone)
+function Xchg.cellOf(side, offer, entry, info)
+    if not (info and info.Kind == "graded") then return 0, 0 end
+    if side == "buy" then return entry.grade, entry.level end
+    local grade, level = tonumber(offer.Grade), tonumber(offer.Level)
+    if grade then return grade, level or 0 end
+    local cell = Xchg.cells[tostring(offer.OfferId)]
+    if cell then return cell[1], cell[2] end
+    return nil, nil
+end
+
+-- after a cancel: give the server a moment, collect what is in the offer (the unfilled part comes back, the filled part
+-- is delivered) and count what a buy already bought, once. If the collect fails, the next check collects it the same way.
+function Xchg.settleAfterCancel(offer, entry)
+    task.wait(1.5)
+    local id = tostring(offer.OfferId)
+    local fresh = offer
+    local _, ex = Xchg.read()
+    if ex then
+        for _, candidate in pairs(Xchg.offersOf(ex)) do
+            if type(candidate) == "table" and tostring(candidate.OfferId) == id then
+                fresh = candidate
+                break
+            end
+        end
+    end
+    local filled = tonumber(fresh.Filled) or 0
+    local ok = Xchg.call("Exchange/Collect", offer.OfferId)
+    if ok then
+        Xchg.touched["c" .. id] = os.clock()
+        Xchg.stats.collected = Xchg.stats.collected + 1
+        if offer.Side == "buy" and not Xchg.counted[id] then
+            Xchg.counted[id] = true
+            entry.got = entry.got + filled
+        end
+        task.wait(0.8) -- let the gems and items arrive before the next offer is priced
+    end
+    return ok
+end
+
+function Xchg.manageOne(ex, offer, now)
+    local side, key = offer.Side, tostring(offer.ItemKey)
+    local own = tonumber(offer.Price)
+    local entry = Xchg.entryFor(side, key)
+    local id = tostring(offer.OfferId)
+    if not (entry and own) then return end
+    local info = Xchg.info(key)
+    local grade, level = Xchg.cellOf(side, offer, entry, info)
+    if not grade then
+        entry.note = "live at " .. Xchg.fmt(own)
+        return
+    end
+    local m = Xchg.getMarket(key, grade, level)
+    if not m then return end
+    local want, why
+    if side == "sell" then
+        local floorPrice = Xchg.floorFor(entry, m)
+        if not floorPrice then return end
+        want, why = Xchg.sellTarget(m, floorPrice, own)
+    else
+        local ceiling = Xchg.ceilFor(entry, m)
+        if not ceiling then return end
+        want, why = Xchg.buyTarget(m, ceiling, own)
+    end
+    if not want then
+        entry.note = (why == "leading" and "cheapest seller" or why)
+        if side == "buy" and why == "leading" then entry.note = "best buyer" end
+        return
+    end
+    local qty = math.max(1, (tonumber(offer.Qty) or 1) - (tonumber(offer.Filled) or 0)) -- what is still waiting to trade
+    local fee = 0
+    if side == "sell" then
+        local _, listingFee = Xchg.sellNet(ex, info, qty, own)
+        fee = listingFee
+    end
+    local age = now - (Xchg.seen[id] or now)
+    local fast = side == "buy" and why == "instant"
+    if not Xchg.worthReplacing(side, own, want, age, key, fee, own * qty, fast) then
+        entry.note = "live at " .. Xchg.fmt(own) .. " (best " .. Xchg.fmt(want) .. ")"
+        return
+    end
+    Xchg.actionsLeft = Xchg.actionsLeft - 1
+    local ok, result = Xchg.call("Exchange/Cancel", offer.OfferId)
+    if not ok then
+        Xchg.onFail("o" .. id, entry, result)
+        return
+    end
+    local stamps = Xchg.reprices[key] or {}
+    stamps[#stamps + 1] = os.clock()
+    Xchg.reprices[key] = stamps
+    Xchg.stats.cancelled = Xchg.stats.cancelled + 1
+    entry.note = "repricing to " .. Xchg.fmt(want)
+    Xchg.act(side == "sell" and "Selling" or "Buying", "Repricing " .. Xchg.nameOf(key) .. " to " .. Xchg.fmt(want))
+    Xchg.settleAfterCancel(offer, entry)
+end
+
+function Xchg.managePass()
+    local data, ex = Xchg.read()
+    if not ex then return end
+    local now = os.clock()
+    local offers = {}
+    local present = {}
+    for _, offer in pairs(Xchg.offersOf(ex)) do
+        if type(offer) == "table" and offer.OfferId ~= nil then
+            local id = tostring(offer.OfferId)
+            present[id] = true
+            offers[#offers + 1] = offer
+            if Xchg.openNow(offer) and not Xchg.seen[id] then Xchg.seen[id] = now end
+        end
+    end
+    for id in pairs(Xchg.seen) do if not present[id] then Xchg.seen[id] = nil end end
+    for id in pairs(Xchg.counted) do if not present[id] then Xchg.counted[id] = nil end end
+    for id in pairs(Xchg.cells) do if not present[id] then Xchg.cells[id] = nil end end
+    for _, offer in ipairs(offers) do
+        if not Xchg.alive() or Xchg.actionsLeft <= 0 then return end
+        local side = offer.Side
+        local on = (side == "sell" and Xchg.sellOn) or (side == "buy" and Xchg.buyOn)
+        if on and Xchg.openNow(offer) and offer.IsWaiting ~= true then
+            Xchg.manageOne(ex, offer, now)
+        end
+    end
+end
+
+function Xchg.placeOffer(side, c, price, why, ex)
+    local payload = { Side = side, ItemKey = c.key, Qty = c.qty, Price = price }
+    if side == "sell" and c.copyId then payload.CopyId = c.copyId end
+    if side == "buy" and c.graded then
+        payload.MinGrade = c.grade
+        payload.MinLevel = c.level
+    end
+    Xchg.actionsLeft = Xchg.actionsLeft - 1
+    Xchg.touched[c.holdKey] = os.clock()
+    local ok, result = Xchg.call("Exchange/Place", payload)
+    if not ok then
+        Xchg.onFail(c.holdKey, c.entry, result)
+        return false
+    end
+    Xchg.fails[c.holdKey] = nil
+    Xchg.free = Xchg.free - 1
+    Xchg.stats.placed = Xchg.stats.placed + 1
+    if side == "sell" and c.graded and type(result) == "table" and result.OfferId ~= nil then
+        Xchg.cells[tostring(result.OfferId)] = { c.grade, c.level }
+    end
+    local name = Xchg.nameOf(c.key)
+    local text
+    if side == "sell" then
+        local net = Xchg.sellNet(ex, Xchg.info(c.key), c.qty, price)
+        text = "Listed " .. name .. " at " .. Xchg.fmt(price) .. "  (you get " .. Xchg.fmt(net) .. ")"
+        c.entry.note = (why == "instant" and "sold at the best buyer's price, " or "listed, ") .. "net " .. Xchg.fmt(net)
+    else
+        text = "Bid " .. Xchg.fmt(price) .. " x" .. c.qty .. " for " .. name
+        c.entry.note = (why == "instant" and "bought at the lowest price, " or "bid placed, ") .. Xchg.fmt(price) .. " each"
+    end
+    Xchg.act(side == "sell" and "Selling" or "Buying", text)
+    task.wait(1.0)
+    return true
+end
+
+function Xchg.placeSells(data, ex)
+    for _, c in ipairs(Xchg.sellables(data, ex)) do
+        if not Xchg.alive() or Xchg.actionsLeft <= 0 then return end
+        local entry = c.entry
+        c.holdKey = "s:" .. tostring(c.copyId or c.key)
+        local live = Xchg.live
+        if not c.copyId and live.sell[c.key] then
+            entry.note = entry.note or "offer is live" -- one live offer per stack item; managePass looks after it
+        elseif Xchg.free <= 0 then
+            Xchg.waitReason = "all your slots are in use"
+            entry.note = "waiting for a free slot"
+            return
+        elseif not Xchg.blocked(c.holdKey) then
+            local m = Xchg.getMarket(c.key, c.grade, c.level)
+            local floorPrice = m and Xchg.floorFor(entry, m)
+            if not m then
+                entry.note = "market not loaded yet"
+            elseif not floorPrice then
+                entry.note = "no recent sales: type a min price"
+                Xchg.waitReason = "set a minimum price for " .. Xchg.nameOf(c.key)
+            else
+                local price, why = Xchg.sellTarget(m, floorPrice, nil)
+                if not price then
+                    entry.note = "waiting: " .. why
+                    Xchg.waitReason = Xchg.nameOf(c.key) .. ": " .. why
+                else
+                    local net = Xchg.sellNet(ex, Xchg.info(c.key), c.qty, price)
+                    if net <= 0 then
+                        entry.note = "the fee is higher than the sale"
+                        Xchg.waitReason = "fee is higher than the sale"
+                    else
+                        Xchg.placeOffer("sell", c, price, why, ex)
+                    end
+                end
+            end
+        end
+    end
+end
+
+function Xchg.placeBuys(data, ex)
+    local gems = tonumber(data.gems) or 0
+    for _, entry in ipairs(Xchg.buy) do
+        if not Xchg.alive() or Xchg.actionsLeft <= 0 then return end
+        local key = entry.key
+        local info = Xchg.info(key)
+        local live = Xchg.live
+        local need = entry.target - entry.got - (live.committed[key] or 0) - (live.closedFilled[key] or 0)
+        if not info then
+            entry.note = "unknown item"
+        elseif need <= 0 then
+            entry.note = live.buy[key] and "waiting for fills" or ("done " .. entry.got .. "/" .. entry.target)
+        elseif live.buy[key] then
+            entry.note = entry.note or "offer is live" -- managePass looks after it
+        elseif Xchg.free <= 0 then
+            Xchg.waitReason = "all your slots are in use"
+            entry.note = "waiting for a free slot"
+        else
+            local holdKey = "b:" .. key
+            local allow = Xchg.allowance(ex, info)
+            local room = nil -- units this item's group may still buy right now (shared by every item of the group)
+            if allow then
+                room = Xchg.allowLeft[allow.group]
+                if room == nil then
+                    room = math.max(0, allow.remaining - (live.groupCommitted[allow.group] or 0))
+                    Xchg.allowLeft[allow.group] = room
+                end
+            end
+            if room and room <= 0 then
+                local when = allow.secs and (", +" .. (allow.nextQty or 1) .. " in " .. Xchg.timeText(allow.secs)) or ""
+                entry.note = "buy limit reached" .. when
+                Xchg.waitReason = Xchg.nameOf(key) .. ": " .. allow.group .. " buy limit reached" .. when
+            elseif not Xchg.blocked(holdKey) then
+                local graded = info.Kind == "graded"
+                local m = Xchg.getMarket(key, graded and entry.grade or 0, graded and entry.level or 0)
+                local ceiling = m and Xchg.ceilFor(entry, m)
+                if not m then
+                    entry.note = "market not loaded yet"
+                elseif not ceiling then
+                    entry.note = "no recent sales: type a max price"
+                    Xchg.waitReason = "set a maximum price for " .. Xchg.nameOf(key)
+                else
+                    local price, why = Xchg.buyTarget(m, ceiling, nil)
+                    if not price then
+                        entry.note = "waiting: " .. why
+                        Xchg.waitReason = Xchg.nameOf(key) .. ": " .. why
+                    else
+                        local budget = math.floor((gems - Xchg.reserve) / price)
+                        local qty = math.min(need, Xchg.MAX_QTY, budget, room or math.huge) -- more would only wait on the Exchange
+                        if qty < 1 then
+                            entry.note = "not enough gems"
+                            Xchg.waitReason = "not enough gems (keeping " .. Xchg.fmt(Xchg.reserve) .. ")"
+                        else
+                            local c = { entry = entry, key = key, holdKey = holdKey, graded = graded,
+                                grade = entry.grade, level = entry.level, qty = qty }
+                            if Xchg.placeOffer("buy", c, price, why, ex) then
+                                gems = gems - price * qty
+                                if room then Xchg.allowLeft[allow.group] = room - qty end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+function Xchg.placePass()
+    local data, ex = Xchg.read()
+    if not ex then return end
+    Xchg.live = Xchg.liveSets(ex)
+    Xchg.free = (tonumber(ex.SlotCap) or 8) - math.max(tonumber(ex.SlotsUsed) or 0, Xchg.live.total)
+    if Xchg.sellOn then Xchg.placeSells(data, ex) end
+    if Xchg.buyOn and Xchg.alive() then Xchg.placeBuys(data, ex) end
+end
+
+function Xchg.prune()
+    local now = os.clock()
+    for id, at in pairs(Xchg.touched) do
+        if now - at > 300 then Xchg.touched[id] = nil end
+    end
+    for id, until_ in pairs(Xchg.holdUntil) do
+        if now > until_ then Xchg.holdUntil[id] = nil end
+    end
+end
+
+function Xchg.finish(ex)
+    if Xchg.errored then
+        Xchg.setState("Error", Xchg.errored)
+    elseif Xchg.acted then
+        Xchg.setState(Xchg.acted.state, Xchg.acted.text)
+    elseif Xchg.waitReason then
+        Xchg.setState("Waiting", Xchg.waitReason)
+    else
+        local live = ex and Xchg.liveSets(ex)
+        Xchg.setState("Monitoring", (live and live.liveCount or 0) .. " live offers")
+    end
+end
+
+function Xchg.step()
+    Xchg.acted, Xchg.errored, Xchg.waitReason = nil, nil, nil
+    Xchg.guidesLeft, Xchg.actionsLeft = Xchg.GUIDES_PER_STEP, Xchg.ACTIONS_PER_STEP
+    Xchg.allowLeft = {}
+    for _, entry in ipairs(Xchg.sell) do entry.note = nil end
+    for _, entry in ipairs(Xchg.buy) do entry.note = nil end
+    if not Xchg.modules() then
+        Xchg.setState("Waiting", "loading game data")
+        return
+    end
+    local data, ex = Xchg.read()
+    if not data then
+        Xchg.setState("Waiting", "player data not ready")
+        return
+    end
+    if not ex then
+        Xchg.setState("Waiting", "exchange data not ready")
+        if os.clock() - Xchg.refreshedAt > 60 then
+            Xchg.refreshedAt = os.clock()
+            Xchg.call("Exchange/Refresh") -- asks the server for the Exchange state, like opening the screen does
+        end
+        return
+    end
+    if ex.Paused == true or ex.Available == false then
+        Xchg.setState("Waiting", "the Exchange is closed right now")
+        return
+    end
+    if os.clock() < Xchg.pauseUntil then
+        Xchg.setState("Waiting", Xchg.pauseWhy or "paused")
+        return
+    end
+    Xchg.prune()
+    Xchg.collectPass()
+    if Xchg.alive() then Xchg.managePass() end
+    if Xchg.alive() then Xchg.placePass() end
+    local _, fresh = Xchg.read()
+    Xchg.finish(fresh or ex)
+end
+
+--------------------------------------------------------------------------------------------------
+-- on / off
+--------------------------------------------------------------------------------------------------
+function Xchg.sync()
+    local want = Xchg.sellOn or Xchg.buyOn
+    if want and not Xchg.running then
+        Xchg.running = true
+        local token = {}
+        Xchg.token = token
+        Xchg.setState("Starting", "")
+        startLoop("xchg", function(isAlive)
+            Xchg.isAlive = isAlive
+            while isAlive() and (Xchg.sellOn or Xchg.buyOn) do
+                local waited = 0
+                while Xchg.stepping and isAlive() and waited < 60 do -- an older loop is still finishing its check
+                    task.wait(0.5)
+                    waited = waited + 0.5
+                end
+                if isAlive() and not Xchg.stepping then
+                    Xchg.stepping = true
+                    local ok, err = pcall(Xchg.step)
+                    Xchg.stepping = false
+                    if not ok then Xchg.setState("Error", string.sub(tostring(err), 1, 70)) end
+                end
+                sleep(Xchg.interval, isAlive)
+            end
+            if Xchg.token == token then
+                Xchg.running = false
+                if not (Xchg.sellOn or Xchg.buyOn) then Xchg.setState("Off", "") end
+            end
+        end)
+    elseif not want and Xchg.running then
+        stopLoop("xchg")
+        Xchg.running = false
+        Xchg.token = nil
+        Xchg.setState("Off", "")
+    end
+end
+
+function Xchg.setOn(side, on)
+    on = on and true or false
+    if side == "sell" then Xchg.sellOn = on else Xchg.buyOn = on end
+    Xchg.sync()
+end
+
+--------------------------------------------------------------------------------------------------
+-- the item lists (used by the tab)
+--------------------------------------------------------------------------------------------------
+-- the category the game's own item pickers use: charm = pet skin, skin = fighter skin, otherwise the item type
+function Xchg.catOf(info)
+    local kind = info.Type
+    if kind == "pskin" then return "charm" end
+    if kind == "fskin" then return "skin" end
+    return tostring(kind)
+end
+
+function Xchg.gradeText(info, grade, level)
+    if grade == nil then return nil end
+    local list = Xchg.gradeList(info)
+    local letter = (list and list[grade + 1]) or tostring(grade)
+    level = tonumber(level) or 0
+    return info.Type == "gear" and (letter .. " +" .. level) or (letter .. " " .. level .. "*")
+end
+
+-- what is in the bag right now that the Exchange accepts, one row per item (copies are counted), read the way the game's
+-- own SELL screen reads it. Slow-ish (it looks at every piece), so it only runs when the list is opened or refreshed.
+-- Returns nil, reason when the game data is not ready.
+function Xchg.bagItems()
+    if not Xchg.modules() then return nil, "game data is not ready yet" end
+    local data, ex = Xchg.read()
+    if not data then return nil, "player data is not ready yet" end
+    local allowed = ex and type(ex.Items) == "table" and ex.Items or nil -- unknown yet: show everything, the server decides
+    local paid = data.paidOk == true
+    local rows, order = {}, {}
+    local function add(info, count, grade, level)
+        if allowed then
+            local ok, enabled = pcall(Xchg.items.IsEnabled, info, allowed, paid)
+            if not (ok and enabled == true) then return end
+        end
+        local row = rows[info.Key]
+        if not row then
+            row = { key = info.Key, name = tostring(info.Name), cat = Xchg.catOf(info), count = 0, info = info }
+            rows[info.Key] = row
+            order[#order + 1] = row
+        end
+        row.count = row.count + count
+        if grade and (not row.grade or grade > row.grade or (grade == row.grade and (level or 0) > (row.level or 0))) then
+            row.grade, row.level = grade, level or 0
+        end
+    end
+    if type(Xchg.pets.Stack) == "table" then
+        for stackKey in pairs(Xchg.pets.Stack) do
+            local okKey, key = pcall(Xchg.items.KeyOfStack, stackKey)
+            local okHave, have = pcall(Xchg.pets.Eggs, data, stackKey)
+            have = okHave and tonumber(have) or 0
+            local info = okKey and key and have > 0 and Xchg.info(key)
+            if info then add(info, have) end
+        end
+    end
+    local seen = 0
+    for _, bag in ipairs({ { "gear", data.gear }, { "pet", data.petBag } }) do
+        if type(bag[2]) == "table" then
+            for id in pairs(bag[2]) do
+                local ok, thing = pcall(Xchg.auction.Pick, data, { k = bag[1], id = id, n = 1 })
+                if ok and type(thing) == "table" then
+                    local okKey, key = pcall(Xchg.items.KeyOfThing, thing)
+                    local info = okKey and key and Xchg.info(key)
+                    if info then
+                        local okGrade, grade, level = pcall(Xchg.items.GradeOf, thing)
+                        add(info, 1, okGrade and grade or nil, okGrade and level or nil)
+                    end
+                end
+                seen = seen + 1
+                if seen % 150 == 0 then task.wait() end -- a big bag must not stall the game
+            end
+        end
+    end
+    for _, row in ipairs(order) do
+        row.low = string.lower(row.name)
+        local best = row.grade ~= nil and Xchg.gradeText(row.info, row.grade, row.level) or nil
+        row.sub = "x" .. Xchg.fmt(row.count) .. (best and ("  -  best " .. best) or "")
+    end
+    table.sort(order, function(a, b)
+        if a.name ~= b.name then return a.name < b.name end
+        return a.key < b.key
+    end)
+    return order
+end
+
+-- everything the Exchange lets this account buy right now (the same list as the game's BUY screen); cached until the
+-- allowed list changes. Returns nil, reason when the game data is not ready.
+function Xchg.buyables()
+    if not Xchg.modules() then return nil, "game data is not ready yet" end
+    local data, ex = Xchg.read()
+    if not (data and ex and type(ex.Items) == "table") then return nil, "the Exchange data is not ready yet" end
+    local paid = data.paidOk == true
+    local cache = Xchg.buyCache
+    if cache and cache.items == ex.Items and cache.paid == paid then return cache.list end
+    local ok, all = pcall(Xchg.items.All)
+    if not ok or type(all) ~= "table" then return nil, "the item list is not available" end
+    local list = {}
+    for _, info in pairs(all) do
+        if type(info) == "table" and type(info.Key) == "string" and info.Name then
+            local okEnabled, enabled = pcall(Xchg.items.IsEnabled, info, ex.Items, paid)
+            if okEnabled and enabled == true then
+                local name = tostring(info.Name)
+                local cat = Xchg.catOf(info)
+                list[#list + 1] = { key = info.Key, name = name, low = string.lower(name), cat = cat, sub = string.upper(cat) }
+            end
+        end
+    end
+    table.sort(list, function(a, b)
+        if a.name ~= b.name then return a.name < b.name end
+        return a.key < b.key
+    end)
+    Xchg.buyCache = { items = ex.Items, paid = paid, list = list }
+    return list
+end
+
+function Xchg.addEntry(side, key)
+    local list = Xchg[side]
+    if #list >= Xchg.MAX_ENTRIES then return false, "the list is full (" .. Xchg.MAX_ENTRIES .. ")" end
+    if Xchg.hasEntry(list, key) then return false, "already in the list" end
+    local entry
+    if side == "sell" then
+        entry = { key = key, floor = 0, keep = 0, maxGrade = Xchg.DEFAULT_MAX_GRADE }
+    else
+        entry = { key = key, ceil = 0, target = 1, got = 0, grade = 0, level = 0 }
+    end
+    table.insert(list, entry)
+    return true, entry
+end
+
+function Xchg.removeEntry(side, entry)
+    local list = Xchg[side]
+    for index, item in ipairs(list) do
+        if item == entry then
+            table.remove(list, index)
+            return true
+        end
+    end
+    return false
+end
+
+function Xchg.modeLabel()
+    return Xchg.mode == "instant" and "Instant" or (Xchg.mode == "resting" and "Resting" or "Smart")
+end
+
+-- the text of one offer line in "Your offers"
+function Xchg.offerLine(offer)
+    local side = offer.Side == "sell" and "SELL" or "BUY"
+    local status = offer.Status
+    local state
+    if status == "closed" then
+        state = ((tonumber(offer.ItemsBox) or 0) > 0 or (tonumber(offer.GemsBox) or 0) > 0) and "READY TO COLLECT" or "CLOSED"
+    elseif offer.IsWaiting then
+        state = "WAITING"
+    elseif status == "open" then
+        state = (tonumber(offer.Filled) or 0) > 0 and "PART FILLED" or "OPEN"
+    else
+        state = string.upper(tostring(status))
+    end
+    return side .. " " .. Xchg.nameOf(tostring(offer.ItemKey)) .. "  " .. Xchg.fmt(offer.Price or 0) ..
+        "  x" .. (tonumber(offer.Qty) or 1) .. "  " .. state
+end
+
 -- settings from the last session (nil on the first run, or when saving is off / unsupported).
 -- pick(saved, fallback) gives the saved on/off value if there is one, else the CONFIG value.
 local Saved = Save.load()
 Elem.applySaved() -- ELEM: its switch and picks come from this account's own file
 Story.applySaved(Saved) -- STORY: its switch, mode, stage and difficulty come from this account's own file
+Xchg.applySaved() -- AUCTION: its mode, prices and items come from this account's own file
 local function pick(saved, fallback)
     if saved ~= nil then
         return saved
@@ -8289,7 +9476,7 @@ if not Fps.supported then
 end
 
 section("Rewards")
-Ui.claimSwitch = switchRow("Auto claim rewards", "Daily, VIP XP, missions, milestones, offline")
+Ui.claimSwitch = switchRow("Auto claim rewards", "Daily, missions, milestones, offline")
 Ui.claimStatus = makeLabel({
     Parent = row(30),
     Size = UDim2.fromScale(1, 1),
@@ -9412,6 +10599,561 @@ Reforge.status = makeLabel({
     Text = Reforge.statusText(),
 })
 
+--========================--
+-- Auction tab (tab 8)    --
+--========================--
+-- Everything here only draws and edits Xchg (the Auto Auction module above). The numbers it shows come from the module and
+-- from the account's own data.exchange, read locally (no network). The tab refreshes once a second, only while it is open.
+do
+    local RED = Color3.fromRGB(235, 90, 90)
+
+    -- a list that grows with its rows (the item lists and the search results)
+    local function listFrame()
+        cur.order = cur.order + 1
+        local frame = new("Frame", {
+            Parent = cur.frame,
+            BackgroundTransparency = 1,
+            Size = UDim2.new(1, 0, 0, 0),
+            AutomaticSize = Enum.AutomaticSize.Y,
+            LayoutOrder = cur.order,
+        })
+        new("UIListLayout", { Parent = frame, Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder })
+        return frame
+    end
+
+    local function clearList(frame)
+        for _, child in ipairs(frame:GetChildren()) do
+            if child:IsA("GuiObject") then child:Destroy() end
+        end
+    end
+
+    -- rows that are rebuilt on the fly use plain :Connect(), not connect(): the connection dies with the row when it is
+    -- destroyed, so rebuilding never piles anything up in App.Connections
+    local function smallButton(parent, text, color, position, size, onClick)
+        local button = new("TextButton", {
+            Parent = parent,
+            Position = position,
+            Size = size,
+            BackgroundColor3 = color,
+            BorderSizePixel = 0,
+            AutoButtonColor = true,
+            Font = Enum.Font.GothamBold,
+            TextSize = 11,
+            TextColor3 = C.dark,
+            Text = text,
+        })
+        new("UICorner", { Parent = button, CornerRadius = UDim.new(0, 6) })
+        button.Activated:Connect(onClick)
+        return button
+    end
+
+    ------------------------------------------------------------------------------------------
+    -- status
+    ------------------------------------------------------------------------------------------
+    usePage(8)
+    section("Auto Auction")
+    Ui.xSellSwitch = switchRow("Auto Sell", "Lists your picked items, best price first")
+    Ui.xBuySwitch = switchRow("Auto Buy", "Bids on your picked items, best price first")
+    Ui.xState = statRow("Status")
+    Ui.xDetail = makeLabel({
+        Parent = row(30),
+        Size = UDim2.fromScale(1, 1),
+        TextSize = 11,
+        TextColor3 = C.sub,
+        TextWrapped = true,
+        TextYAlignment = Enum.TextYAlignment.Top,
+        Text = "",
+    })
+    Ui.xSession = statRow("Actions")
+
+    section("Your offers")
+    Ui.xOffers = {}
+    for index = 1, 8 do
+        local frame = row(15)
+        frame.Visible = false
+        Ui.xOffers[index] = {
+            frame = frame,
+            label = makeLabel({
+                Parent = frame,
+                Size = UDim2.fromScale(1, 1),
+                TextSize = 11,
+                TextTruncate = Enum.TextTruncate.AtEnd,
+                Text = "",
+            }),
+        }
+    end
+    Ui.xNoOffersFrame = row(15)
+    makeLabel({ Parent = Ui.xNoOffersFrame, Size = UDim2.fromScale(1, 1), TextSize = 11, TextColor3 = C.sub, Text = "No offers right now" })
+
+    ------------------------------------------------------------------------------------------
+    -- pricing
+    ------------------------------------------------------------------------------------------
+    section("Pricing")
+    Xchg.modeGroup = chipGroup("Mode", { "Smart", "Instant", "Resting" }, { Xchg.modeLabel() }, 3, function(list)
+        local pick = list[1]
+        Xchg.mode = pick == "Instant" and "instant" or (pick == "Resting" and "resting" or "smart")
+    end)
+    makeLabel({
+        Parent = row(40),
+        Size = UDim2.fromScale(1, 1),
+        TextSize = 10,
+        TextColor3 = C.sub,
+        TextWrapped = true,
+        TextYAlignment = Enum.TextYAlignment.Top,
+        Text = "Smart: trade at once when your limit allows it, otherwise post a slightly better offer. " ..
+            "Instant: only trade at once. Resting: only post offers and wait.",
+    })
+    Ui.xDiff = numberRow("Max price difference", Xchg.maxDiff, function(value)
+        Xchg.maxDiff = math.clamp(math.floor(value), 1, 1000000000)
+        Ui.xDiff.Text = tostring(Xchg.maxDiff)
+    end)
+    Ui.xEvery = numberRow("Check every (sec)", Xchg.interval, function(value)
+        Xchg.interval = math.clamp(math.floor(value), 15, 600)
+        Ui.xEvery.Text = tostring(Xchg.interval)
+    end)
+    Ui.xReserve = numberRow("Keep gems", Xchg.reserve, function(value)
+        Xchg.reserve = math.clamp(math.floor(value), 0, Xchg.MAX_PRICE)
+        Ui.xReserve.Text = tostring(Xchg.reserve)
+    end)
+
+    ------------------------------------------------------------------------------------------
+    -- pickers: what is in your bag (to sell) and everything the Exchange lets you buy
+    ------------------------------------------------------------------------------------------
+    local BLUE = Color3.fromRGB(120, 150, 230)
+    local PAGE = 6 -- rows drawn at a time: a page change redraws 6 rows, never the whole list
+
+    local function drawPicker(st)
+        clearList(st.list)
+        local total = #st.shown
+        local pages = math.max(1, math.ceil(total / PAGE))
+        st.page = math.clamp(st.page, 1, pages)
+        setText(st.pageLabel, "PAGE " .. st.page .. " / " .. pages)
+        for index = (st.page - 1) * PAGE + 1, math.min(total, st.page * PAGE) do
+            local item = st.shown[index]
+            local frame = new("Frame", {
+                Parent = st.list,
+                Size = UDim2.new(1, 0, 0, 38),
+                BackgroundColor3 = C.bar,
+                BorderSizePixel = 0,
+                LayoutOrder = index,
+            })
+            new("UICorner", { Parent = frame, CornerRadius = UDim.new(0, 8) })
+            makeLabel({
+                Parent = frame,
+                Position = UDim2.fromOffset(8, 3),
+                Size = UDim2.new(1, -84, 0, 17),
+                Font = Enum.Font.GothamMedium,
+                TextSize = 11,
+                TextTruncate = Enum.TextTruncate.AtEnd,
+                Text = item.name,
+            })
+            makeLabel({
+                Parent = frame,
+                Position = UDim2.fromOffset(8, 21),
+                Size = UDim2.new(1, -84, 0, 14),
+                TextSize = 10,
+                TextColor3 = C.sub,
+                TextTruncate = Enum.TextTruncate.AtEnd,
+                Text = item.sub or "",
+            })
+            local added = Xchg.hasEntry(Xchg[st.side], item.key)
+            local button = smallButton(
+                frame, added and "ADDED" or "ADD", added and C.off or C.on,
+                UDim2.new(1, -72, 0.5, -12), UDim2.fromOffset(64, 24),
+                function()
+                    local mine
+                    for _, entry in ipairs(Xchg[st.side]) do
+                        if entry.key == item.key then mine = entry end
+                    end
+                    if mine then
+                        Xchg.removeEntry(st.side, mine)
+                        setText(st.info, item.name .. " removed", C.sub)
+                    else
+                        local ok, result = Xchg.addEntry(st.side, item.key)
+                        if ok then
+                            setText(st.info, item.name .. " added", C.on)
+                        else
+                            setText(st.info, tostring(result), RED)
+                        end
+                    end
+                    Xchg.rebuildLists()
+                    drawPicker(st)
+                end
+            )
+            if added then button.TextColor3 = C.text end
+        end
+    end
+
+    local function applyPicker(st)
+        local text = string.lower((string.gsub(st.text, "^%s+", "")))
+        local shown = {}
+        for _, item in ipairs(st.all) do
+            if (st.cat == "all" or item.cat == st.cat) and (text == "" or string.find(item.low, text, 1, true)) then
+                shown[#shown + 1] = item
+            end
+        end
+        st.shown = shown
+        setText(st.info, #shown .. (#shown == 1 and " item " or " items ") .. (st.side == "sell" and "in your bag" or "on the Exchange"), C.sub)
+        drawPicker(st)
+    end
+
+    local function reloadPicker(st)
+        if st.loading then return end
+        st.loading = true
+        setText(st.info, "Loading...", C.sub)
+        task.spawn(function()
+            local list, why
+            if st.side == "sell" then list, why = Xchg.bagItems() else list, why = Xchg.buyables() end
+            st.loading = false
+            if not (App.alive and st.list.Parent) then return end
+            if not list then
+                st.all, st.shown, st.loaded = {}, {}, false
+                drawPicker(st)
+                setText(st.info, (why or "not ready") .. " - tap REFRESH", C.warn)
+                return
+            end
+            local present, cats = {}, {}
+            for _, item in ipairs(list) do
+                if not present[item.cat] then
+                    present[item.cat] = true
+                    cats[#cats + 1] = item.cat
+                end
+            end
+            table.sort(cats)
+            table.insert(cats, 1, "all")
+            st.all, st.cats, st.loaded = list, cats, true
+            if st.cat ~= "all" and not present[st.cat] then st.cat = "all" end
+            st.catButton.Text = string.upper(st.cat)
+            applyPicker(st)
+        end)
+    end
+
+    local function buildPicker(side)
+        local st = { side = side, cat = "all", cats = { "all" }, text = "", page = 1, all = {}, shown = {}, loaded = false, loading = false }
+        Ui.xPickers[side] = st
+        local controls = row(32)
+        st.catButton = smallButton(controls, "ALL", BLUE, UDim2.fromScale(0, 0), UDim2.new(0.3, -4, 1, 0), function()
+            local index = table.find(st.cats, st.cat) or 1
+            st.cat = st.cats[index % #st.cats + 1]
+            st.catButton.Text = string.upper(st.cat)
+            st.page = 1
+            applyPicker(st)
+        end)
+        st.catButton.TextSize = 11
+        local box = new("TextBox", {
+            Parent = controls,
+            Position = UDim2.fromScale(0.3, 0),
+            Size = UDim2.fromScale(0.7, 1),
+            BackgroundColor3 = C.bar,
+            BorderSizePixel = 0,
+            Font = Enum.Font.GothamMedium,
+            TextSize = 12,
+            TextColor3 = C.text,
+            PlaceholderText = side == "sell" and "Filter your bag..." or "Search the Exchange...",
+            PlaceholderColor3 = C.sub,
+            ClearTextOnFocus = false,
+            TextXAlignment = Enum.TextXAlignment.Left,
+            Text = "",
+        })
+        new("UICorner", { Parent = box, CornerRadius = UDim.new(0, 8) })
+        new("UIPadding", { Parent = box, PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10) })
+        local typed = 0
+        connect(box:GetPropertyChangedSignal("Text"), function()
+            typed = typed + 1
+            local mine = typed
+            task.delay(0.3, function()
+                if mine == typed and App.alive and st.list.Parent then
+                    st.text, st.page = box.Text, 1
+                    applyPicker(st)
+                end
+            end)
+        end)
+        st.info = makeLabel({ Parent = row(14), Size = UDim2.fromScale(1, 1), TextSize = 10, TextColor3 = C.sub, Text = "Opens when you open this tab" })
+        st.list = listFrame()
+        local pager = row(28)
+        smallButton(pager, "<", BLUE, UDim2.fromScale(0, 0), UDim2.new(0.18, -4, 1, 0), function()
+            st.page = st.page - 1
+            drawPicker(st)
+        end)
+        st.pageLabel = makeLabel({
+            Parent = pager,
+            Position = UDim2.fromScale(0.18, 0),
+            Size = UDim2.fromScale(0.38, 1),
+            TextSize = 11,
+            TextColor3 = C.sub,
+            TextXAlignment = Enum.TextXAlignment.Center,
+            Text = "PAGE 1 / 1",
+        })
+        smallButton(pager, ">", BLUE, UDim2.fromScale(0.56, 0), UDim2.new(0.18, -4, 1, 0), function()
+            st.page = st.page + 1
+            drawPicker(st)
+        end)
+        smallButton(pager, "REFRESH", BLUE, UDim2.fromScale(0.74, 0), UDim2.fromScale(0.26, 1), function()
+            reloadPicker(st)
+        end)
+        return st
+    end
+    Ui.xPickers = {}
+
+    ------------------------------------------------------------------------------------------
+    -- the picked items (one card each)
+    ------------------------------------------------------------------------------------------
+    Ui.xEntryLines = {}
+    Ui.xLimitLines = {}
+    section("Sell from your bag")
+    buildPicker("sell")
+    section("Selling")
+    Ui.xSellList = listFrame()
+    section("Buy from the Exchange")
+    buildPicker("buy")
+    section("Buying")
+    Ui.xBuyList = listFrame()
+
+    local function digitsOf(text)
+        return tonumber((string.gsub(text, "[^%d]", ""))) or 0
+    end
+
+    -- a number box inside an item card, placed by scale so it also fits a narrow window
+    local function cardBox(inner, captionText, x, width, widthOffset, text, placeholder, onCommit)
+        makeLabel({
+            Parent = inner,
+            Position = UDim2.new(x, 0, 0, 22),
+            Size = UDim2.new(width, widthOffset, 0, 12),
+            TextSize = 9,
+            TextColor3 = C.sub,
+            TextTruncate = Enum.TextTruncate.AtEnd,
+            Text = captionText,
+        })
+        local box = new("TextBox", {
+            Parent = inner,
+            Position = UDim2.new(x, 0, 0, 36),
+            Size = UDim2.new(width, widthOffset, 0, 26),
+            BackgroundColor3 = C.dark,
+            BorderSizePixel = 0,
+            Font = Enum.Font.GothamMedium,
+            TextSize = 12,
+            TextColor3 = C.text,
+            PlaceholderText = placeholder,
+            PlaceholderColor3 = C.sub,
+            ClearTextOnFocus = false,
+            Text = text,
+        })
+        new("UICorner", { Parent = box, CornerRadius = UDim.new(0, 6) })
+        box.FocusLost:Connect(function()
+            onCommit(box)
+        end)
+        return box
+    end
+
+    function Xchg.entryRow(parent, side, entry, order)
+        local info = Xchg.info(entry.key)
+        local graded = info ~= nil and info.Kind == "graded"
+        local frame = new("Frame", {
+            Parent = parent,
+            Size = UDim2.new(1, 0, 0, side == "buy" and 102 or 84),
+            BackgroundColor3 = C.bar,
+            BorderSizePixel = 0,
+            LayoutOrder = order,
+        })
+        new("UICorner", { Parent = frame, CornerRadius = UDim.new(0, 8) })
+        makeLabel({
+            Parent = frame,
+            Position = UDim2.fromOffset(8, 4),
+            Size = UDim2.new(1, -44, 0, 18),
+            Font = Enum.Font.GothamBold,
+            TextSize = 12,
+            TextTruncate = Enum.TextTruncate.AtEnd,
+            Text = Xchg.nameOf(entry.key),
+        })
+        local remove = smallButton(frame, "X", C.off, UDim2.new(1, -32, 0, 4), UDim2.fromOffset(24, 20), function()
+            Xchg.removeEntry(side, entry)
+            Xchg.rebuildLists()
+            for _, st in pairs(Ui.xPickers) do
+                if st.loaded then drawPicker(st) end -- so the ADDED buttons turn back into ADD
+            end
+        end)
+        remove.TextColor3 = C.text
+        local inner = new("Frame", {
+            Parent = frame,
+            Position = UDim2.fromOffset(8, 0),
+            Size = UDim2.new(1, -16, 1, 0),
+            BackgroundTransparency = 1,
+        })
+        if side == "sell" then
+            local list = graded and Xchg.gradeList(info) or nil
+            cardBox(inner, "MIN EACH (0=AUTO)", 0, graded and 0.44 or 0.62, -4, tostring(entry.floor), "0", function(box)
+                entry.floor = math.clamp(digitsOf(box.Text), 0, Xchg.MAX_PRICE)
+                box.Text = tostring(entry.floor)
+            end)
+            cardBox(inner, "KEEP (BEST)", graded and 0.44 or 0.62, graded and 0.22 or 0.38, graded and -4 or 0, tostring(entry.keep), "0", function(box)
+                entry.keep = math.clamp(digitsOf(box.Text), 0, Xchg.MAX_QTY)
+                box.Text = tostring(entry.keep)
+            end)
+            if graded then
+                -- copies of a higher grade than this are never sold (so your S and above stay safe)
+                cardBox(inner, "SELL UP TO", 0.66, 0.34, 0, (list and list[entry.maxGrade + 1]) or tostring(entry.maxGrade), "A", function(box)
+                    local text = string.upper((string.gsub(box.Text, "%s", "")))
+                    local index = list and table.find(list, text)
+                    local value = index and index - 1 or digitsOf(text)
+                    entry.maxGrade = math.clamp(value, 0, list and #list - 1 or 9)
+                    box.Text = (list and list[entry.maxGrade + 1]) or tostring(entry.maxGrade)
+                end)
+            end
+        else
+            local list = graded and Xchg.gradeList(info) or nil
+            cardBox(inner, "MAX EACH (0=AUTO)", 0, graded and 0.40 or 0.60, -4, tostring(entry.ceil), "0", function(box)
+                entry.ceil = math.clamp(digitsOf(box.Text), 0, Xchg.MAX_PRICE)
+                box.Text = tostring(entry.ceil)
+            end)
+            cardBox(inner, "AMOUNT", graded and 0.40 or 0.60, graded and 0.18 or 0.40, graded and -4 or 0, tostring(entry.target), "1", function(box)
+                entry.target = math.clamp(digitsOf(box.Text), 0, Xchg.MAX_QTY)
+                box.Text = tostring(entry.target)
+            end)
+            if graded then
+                cardBox(inner, "MIN GRADE", 0.58, 0.22, -4, (list and list[entry.grade + 1]) or tostring(entry.grade), "D", function(box)
+                    local text = string.upper((string.gsub(box.Text, "%s", "")))
+                    local index = list and table.find(list, text)
+                    local value = index and index - 1 or digitsOf(text)
+                    entry.grade = math.clamp(value, 0, list and #list - 1 or 9)
+                    box.Text = (list and list[entry.grade + 1]) or tostring(entry.grade)
+                end)
+                local maxLevel = info.Type == "gear" and (Xchg.contract and Xchg.contract.GEAR_MAX_LEVEL or 10)
+                    or (Xchg.contract and Xchg.contract.PET_MAX_STARS or 5)
+                cardBox(inner, info.Type == "gear" and "MIN LEVEL" or "MIN STARS", 0.80, 0.20, 0, tostring(entry.level), "0", function(box)
+                    entry.level = math.clamp(digitsOf(box.Text), 0, maxLevel)
+                    box.Text = tostring(entry.level)
+                end)
+            end
+        end
+        Ui.xEntryLines[entry] = makeLabel({
+            Parent = frame,
+            Position = UDim2.fromOffset(8, 66),
+            Size = UDim2.new(1, -16, 0, 14),
+            TextSize = 10,
+            TextColor3 = C.sub,
+            TextTruncate = Enum.TextTruncate.AtEnd,
+            Text = "",
+        })
+        if side == "buy" then
+            -- the buy limit of this item's group (units left, and when the next ones free up)
+            Ui.xLimitLines[entry] = makeLabel({
+                Parent = frame,
+                Position = UDim2.fromOffset(8, 84),
+                Size = UDim2.new(1, -16, 0, 14),
+                TextSize = 10,
+                TextColor3 = C.sub,
+                TextTruncate = Enum.TextTruncate.AtEnd,
+                Text = "",
+            })
+        end
+    end
+
+    function Xchg.rebuildLists()
+        Ui.xEntryLines = {}
+        Ui.xLimitLines = {}
+        for _, pair in ipairs({ { Ui.xSellList, "sell" }, { Ui.xBuyList, "buy" } }) do
+            local frame, side = pair[1], pair[2]
+            clearList(frame)
+            local list = side == "sell" and Xchg.sell or Xchg.buy
+            if #list == 0 then
+                local empty = new("Frame", { Parent = frame, Size = UDim2.new(1, 0, 0, 16), BackgroundTransparency = 1 })
+                makeLabel({
+                    Parent = empty,
+                    Size = UDim2.fromScale(1, 1),
+                    TextSize = 11,
+                    TextColor3 = C.sub,
+                    Text = side == "sell" and "Nothing picked: Auto Sell does nothing" or "Nothing picked: Auto Buy does nothing",
+                })
+            end
+            for index, entry in ipairs(list) do
+                Xchg.entryRow(frame, side, entry, index)
+            end
+        end
+    end
+    Xchg.rebuildLists()
+    if #Xchg.sell + #Xchg.buy > 0 then
+        -- saved items: load the game's item names once, then draw the cards again with real names and grade boxes
+        task.spawn(function()
+            if Xchg.modules() and App.alive and Ui.xSellList.Parent then Xchg.rebuildLists() end
+        end)
+    end
+
+    ------------------------------------------------------------------------------------------
+    -- once a second, only while this tab is open
+    ------------------------------------------------------------------------------------------
+    local STATE_COLORS = {
+        Off = C.sub, Starting = C.sub, Monitoring = C.on, Completed = C.on,
+        Buying = C.text, Selling = C.text, Waiting = C.warn, Error = RED,
+    }
+
+    function Ui.refreshAuction()
+        local now = os.clock()
+        if now - (Ui.xSeenAt or -1e9) > 3 then
+            -- the tab was just opened (it only refreshes while open): read the bag again, load the Exchange list once
+            for _, st in pairs(Ui.xPickers) do
+                if st.side == "sell" or not st.loaded then reloadPicker(st) end
+            end
+        end
+        Ui.xSeenAt = now
+        setText(Ui.xState, Xchg.state, STATE_COLORS[Xchg.state] or C.text)
+        setText(Ui.xDetail, Xchg.detail)
+        setText(Ui.xSession, Xchg.stats.placed .. " placed  -  " .. Xchg.stats.cancelled .. " replaced  -  " .. Xchg.stats.collected .. " collected")
+        local data = Data.get() -- local read only: never asks the game for anything
+        local ex = data and type(data.exchange) == "table" and data.exchange or nil
+        local offers = {}
+        if ex then
+            for _, offer in pairs(Xchg.offersOf(ex)) do
+                if type(offer) == "table" then offers[#offers + 1] = offer end
+            end
+            table.sort(offers, function(a, b) return tostring(a.OfferId) < tostring(b.OfferId) end)
+        end
+        for index, slot in ipairs(Ui.xOffers) do
+            local offer = offers[index]
+            if offer then
+                setText(slot.label, Xchg.offerLine(offer), offer.Status == "closed" and C.warn or C.text)
+            end
+            if slot.frame.Visible ~= (offer ~= nil) then slot.frame.Visible = offer ~= nil end
+        end
+        local none = #offers == 0
+        if Ui.xNoOffersFrame.Visible ~= none then Ui.xNoOffersFrame.Visible = none end
+        if next(Ui.xEntryLines) then
+            local live = ex and Xchg.liveSets(ex)
+            for entry, label in pairs(Ui.xEntryLines) do
+                local side = entry.floor ~= nil and "sell" or "buy"
+                local parts = {}
+                local offer = live and live[side][entry.key]
+                if offer then
+                    local price, qty = tonumber(offer.Price) or 0, tonumber(offer.Qty) or 1
+                    local text = "LIVE " .. Xchg.fmt(price) .. " x" .. qty
+                    if (tonumber(offer.Filled) or 0) > 0 then text = text .. " (" .. offer.Filled .. " filled)" end
+                    if side == "sell" then
+                        local net = Xchg.sellNet(ex, Xchg.info(entry.key), qty, price)
+                        text = text .. ", you get " .. Xchg.fmt(net)
+                    end
+                    parts[#parts + 1] = text
+                end
+                if side == "buy" then parts[#parts + 1] = "bought " .. entry.got .. "/" .. entry.target end
+                if entry.note then parts[#parts + 1] = entry.note end
+                setText(label, #parts > 0 and table.concat(parts, " - ") or "idle")
+            end
+        end
+        for entry, label in pairs(Ui.xLimitLines) do
+            local info = Xchg.info(entry.key)
+            local allow = ex and info and Xchg.allowance(ex, info)
+            local text, color = "", C.sub
+            if allow then
+                text = "LIMIT " .. string.upper(allow.group) .. ": " .. allow.remaining .. "/" .. allow.limit .. " left"
+                if allow.hours then text = text .. " per " .. allow.hours .. "H" end
+                if allow.secs then text = text .. "  -  +" .. (allow.nextQty or 1) .. " in " .. Xchg.timeText(allow.secs) end
+                if allow.remaining <= 0 then color = C.warn end
+            elseif ex and info then
+                text = "no buy limit on this item"
+            end
+            setText(label, text, color)
+        end
+    end
+end
+
 local function syncSwitches()
     Ui.afkSwitch.draw(Afk.enabled)
     Ui.fpsSwitch.draw(Fps.enabled)
@@ -9441,10 +11183,13 @@ local function syncSwitches()
     Ui.tradeAcceptSwitch.draw(Trade.accept)
     Ui.tradeWornSwitch.draw(Trade.includeWorn)
     Ui.tradeKeepSwitch.draw(Trade.keepStarPets)
+    Ui.xSellSwitch.draw(Xchg.sellOn) -- AUCTION
+    Ui.xBuySwitch.draw(Xchg.buyOn)
     tween(dot, { BackgroundColor3 = Afk.enabled and C.on or C.off })
     bubbleDot.BackgroundColor3 = Afk.enabled and C.on or C.off
     -- the dots on the tab names: is anything switched on in that tab?
     Tabs.mark(1, Afk.enabled or Fps.enabled or Claim.on or Replay.on)
+    Tabs.mark(8, Xchg.sellOn or Xchg.buyOn) -- AUCTION
     Tabs.mark(2, Summon.auto or Summon.free)
     Tabs.mark(3, Food.cook or Food.eat)
     Tabs.mark(4, Hook.gemsOn or Hook.gearOn)
@@ -9610,7 +11355,7 @@ function Ui.refreshGear()
     setText(Reforge.status, Reforge.statusText())
 end
 
-local refreshers = { Ui.refreshMain, Ui.refreshSummon, Ui.refreshFood, Ui.refreshDiscord, Ui.refreshTrade, Ui.refreshModes, Ui.refreshGear }
+local refreshers = { Ui.refreshMain, Ui.refreshSummon, Ui.refreshFood, Ui.refreshDiscord, Ui.refreshTrade, Ui.refreshModes, Ui.refreshGear, Ui.refreshAuction }
 
 local function refresh()
     local update = refreshers[Tabs.active]
@@ -9624,6 +11369,16 @@ Tabs.onSelect = function()
     pcall(refresh)
 end
 Tabs.select(1)
+
+-- AUCTION: the two switches. Each account has its own (saved in this account's own file)
+connect(Ui.xSellSwitch.hit.Activated, function()
+    Xchg.setOn("sell", not Xchg.sellOn)
+    syncSwitches()
+end)
+connect(Ui.xBuySwitch.hit.Activated, function()
+    Xchg.setOn("buy", not Xchg.buyOn)
+    syncSwitches()
+end)
 
 -- toggles
 connect(Ui.afkSwitch.hit.Activated, function()
@@ -9862,6 +11617,7 @@ function App.Unload()
     pcall(Save.flush) -- first, while the switches still show what you picked
     pcall(Elem.flush) -- ELEM
     pcall(Story.flush) -- STORY
+    pcall(Xchg.flush) -- AUCTION
     App.alive = false
     if App.StopDrag then
         App.StopDrag()
@@ -10163,10 +11919,18 @@ end)
 pcall(syncSwitches)
 pcall(refresh)
 
+-- AUCTION: switch on again what this account had on last time (the check loop only exists while something is on)
+if Xchg.savedSell or Xchg.savedBuy then
+    Xchg.setOn("sell", Xchg.savedSell)
+    Xchg.setOn("buy", Xchg.savedBuy)
+    pcall(syncSwitches)
+end
+
 -- from here on, any change to a switch or a pick is written to the file within ~2 seconds
 Save.arm()
 Elem.arm() -- ELEM
 Story.arm() -- STORY
+Xchg.arm() -- AUCTION
 if Save.active then
     startLoop("save", function(isAlive)
         while isAlive() do
@@ -10175,6 +11939,7 @@ if Save.active then
                 pcall(Save.flush)
                 pcall(Elem.flush) -- ELEM
                 pcall(Story.flush) -- STORY
+                pcall(Xchg.flush) -- AUCTION
             end
         end
     end)
