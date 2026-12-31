@@ -1,3 +1,5 @@
+if game.PlaceId ~= 127888232241302 then return end
+
 -- AntiAfk + AutoSummon | BUILD 2026-12-31f | Auto presses COLLECT on the WELCOME BACK (offline reward) popup | Auto Trade closes the TRADE COMPLETE popup (NICE!) by itself | Raid role "No Raid" (this account skips Raid, the others keep going) | Auto Story: plays the stage you pick (chapter, stage, difficulty from the game's own Shared.Story), then replays it or goes on | Auto Trade: separate Send / Accept player lists (shared by every clone) | Auto Guild Boss + Auto World Boss + one priority order for every fighting mode (see Prio)
 -- Priority when several are on: 1 World Boss, 2 Boss Rush, 3 Guild Boss, 4 Elemental Rush, 5 Raid, 6 everything else. Guild Boss and World Boss
 -- use the shared team slots and the shared settings file like every other mode. Elemental Rush and Auto Story are the per-account ones.
