@@ -1,4 +1,4 @@
--- AntiAfk + AutoSummon | BUILD 2026-12-30c | Raid role "No Raid" (this account skips Raid, the others keep going) | Auto Story: plays the stage you pick (chapter, stage, difficulty from the game's own Shared.Story), then replays it or goes on | Auto Trade: separate Send / Accept player lists (shared by every clone) | Auto Guild Boss + Auto World Boss + one priority order for every fighting mode (see Prio)
+-- AntiAfk + AutoSummon | BUILD 2026-12-31f | Auto presses COLLECT on the WELCOME BACK (offline reward) popup | Auto Trade closes the TRADE COMPLETE popup (NICE!) by itself | Raid role "No Raid" (this account skips Raid, the others keep going) | Auto Story: plays the stage you pick (chapter, stage, difficulty from the game's own Shared.Story), then replays it or goes on | Auto Trade: separate Send / Accept player lists (shared by every clone) | Auto Guild Boss + Auto World Boss + one priority order for every fighting mode (see Prio)
 -- Priority when several are on: 1 World Boss, 2 Boss Rush, 3 Guild Boss, 4 Elemental Rush, 5 Raid, 6 everything else. Guild Boss and World Boss
 -- use the shared team slots and the shared settings file like every other mode. Elemental Rush and Auto Story are the per-account ones.
 -- (build 2026-12-27f: Auto Elemental Rush (one boss, own team slot) + Infinite slot kept | its settings are saved per account
@@ -161,6 +161,7 @@ local CONFIG = {
     ClaimTimeout = 15,                   -- seconds to wait for the server to answer a claim
     ClaimOffline = true,                 -- also claim the offline reward after joining (tries up to 3 times)
     ClaimGroup = true,                   -- also try the one-time group reward once per session
+    PopupAutoClose = true,               -- press COLLECT on the WELCOME BACK (offline reward) popup
     ReplayAutoStart = false,             -- REPLAY: Auto Play Again on when the script starts (first run only, see SaveSettings)
     ElemAutoStart = false,               -- ELEM: Auto Elemental Rush on when the script starts (first run only, per account)
     ElemUseKeys = true,                  -- ELEM: after the free wins are used, spend Elemental Keys (1 per WIN) (first run only)
@@ -1363,6 +1364,85 @@ function Replay.shown(object, playerGui)
         node = node.Parent
     end
     return node == playerGui
+end
+
+--========================--
+-- Auto COLLECT of the WELCOME BACK popup (build 2026-12-31f)
+--========================--
+-- Found with the dump script:
+--   PlayerGui.RollBrawl.HUD.Offline.panel.Button                    COLLECT of "WELCOME BACK! your team kept fighting"
+-- When it is on screen, its own button handlers are fired (the same thing a tap does), so the game
+-- makes its own claim / closes its own window. If the offline popup is still there after 3 presses, it is hidden
+-- (only the picture; the reward is claimed by the game's button or by Auto claim above).
+local Popups = { total = 0, state = {} }
+
+local POPUPS = {
+    { key = "offline", path = { "RollBrawl", "HUD", "Offline", "panel", "Button" }, root = { "RollBrawl", "HUD", "Offline" } },
+}
+
+local function popupFind(path, needButton)
+    local playerGui = Player:FindFirstChildOfClass("PlayerGui")
+    if not playerGui then return nil end
+    local node = playerGui
+    for _, name in ipairs(path) do
+        node = node and node:FindFirstChild(name)
+    end
+    if node and (not needButton or node:IsA("GuiButton")) and Replay.shown(node, playerGui) then
+        return node
+    end
+    return nil
+end
+
+local function popupPress(button)
+    if typeof(getconnections) == "function" then
+        for _, name in ipairs({ "Activated", "MouseButton1Click" }) do
+            local okList, list = pcall(getconnections, button[name])
+            if okList and type(list) == "table" then
+                for _, connection in ipairs(list) do
+                    pcall(function() connection:Fire() end)
+                end
+            end
+        end
+    elseif typeof(firesignal) == "function" then
+        pcall(firesignal, button.Activated)
+        pcall(firesignal, button.MouseButton1Click)
+    end
+end
+
+function Popups.check()
+    for _, entry in ipairs(POPUPS) do
+        local state = Popups.state[entry.key]
+        if not state then
+            state = { presses = 0, nextAt = 0 }
+            Popups.state[entry.key] = state
+        end
+        local button = popupFind(entry.path, true)
+        if not button then
+            state.presses = 0 -- gone: ready for the next time it shows
+        elseif os.clock() >= state.nextAt then
+            if state.presses < 3 then
+                state.presses = state.presses + 1
+                state.nextAt = os.clock() + 1
+                Popups.total = Popups.total + 1
+                popupPress(button)
+            elseif entry.root and state.presses == 3 then
+                state.presses = 4
+                local root = popupFind(entry.root, false)
+                if root and root:IsA("GuiObject") then
+                    pcall(function() root.Visible = false end)
+                end
+            end
+        end
+    end
+end
+
+function Popups.start()
+    startLoop("popups", function(isAlive)
+        while isAlive() do
+            pcall(Popups.check)
+            sleep(0.5, isAlive)
+        end
+    end)
 end
 
 -- the PLAY AGAIN button of the raid result window, when it is on screen:
@@ -2930,6 +3010,56 @@ function Trade.answer(fromId, yes)
     return Trade.call(yes and "yes" or "no", fromId)
 end
 
+-- AUTO CLOSE of the "TRADE COMPLETE! ... NICE!" popup (build 2026-12-31e)
+-- When the game says a trade is "done", wait up to 10 s for PlayerGui.RollBrawl.HUD.TradeDone.panel.Button
+-- (the NICE! button) to be on screen and fire its click handlers. Nothing else is ever pressed.
+Trade.autoClose = true
+Trade.closing = false
+
+function Trade.niceButton()
+    local playerGui = Player:FindFirstChildOfClass("PlayerGui")
+    if not playerGui then return nil end
+    local node = playerGui
+    for _, name in ipairs({ "RollBrawl", "HUD", "TradeDone", "panel", "Button" }) do
+        node = node and node:FindFirstChild(name)
+    end
+    if node and node:IsA("GuiButton") and Replay.shown(node, playerGui) then
+        return node
+    end
+    return nil
+end
+
+function Trade.closePopup()
+    if not Trade.autoClose or Trade.closing then return end
+    Trade.closing = true
+    task.spawn(function()
+        local stop = os.clock() + 10
+        while App.alive and os.clock() < stop do
+            local button = Trade.niceButton()
+            if button then
+                if typeof(getconnections) == "function" then
+                    for _, name in ipairs({ "Activated", "MouseButton1Click" }) do
+                        local okList, list = pcall(getconnections, button[name])
+                        if okList and type(list) == "table" then
+                            for _, connection in ipairs(list) do
+                                pcall(function() connection:Fire() end)
+                            end
+                        end
+                    end
+                elseif typeof(firesignal) == "function" then
+                    pcall(firesignal, button.Activated)
+                    pcall(firesignal, button.MouseButton1Click)
+                end
+                task.wait(0.5)
+                if not Trade.niceButton() then break end
+            else
+                task.wait(0.25)
+            end
+        end
+        Trade.closing = false
+    end)
+end
+
 function Trade.event(kind, payload)
     payload = type(payload) == "table" and payload or {}
     if kind == "request" then
@@ -2957,6 +3087,7 @@ function Trade.event(kind, payload)
     elseif kind == "done" then
         Trade.record(Trade.room)
         Trade.room = nil
+        Trade.closePopup() -- press NICE! on the TRADE COMPLETE popup
     elseif kind == "closed" or kind == "failed" then
         Trade.note = tostring(payload.msg or "Trade closed")
         Trade.room = nil
@@ -11856,6 +11987,9 @@ if pick(Saved and Saved.eat, CONFIG.EatAutoStart) then
 end
 if pick(Saved and Saved.claim, CONFIG.ClaimAutoStart) then
     Claim.setOn(true)
+end
+if CONFIG.PopupAutoClose ~= false then
+    Popups.start()
 end
 if pick(Saved and Saved.replay, CONFIG.ReplayAutoStart) then -- REPLAY
     Replay.setOn(true)
