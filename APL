@@ -8,6 +8,11 @@
 -- Only the Elemental Rush switch, boss and Elemental Team Slot (AntiAfkElemRush_<UserId>.json) and the Auto Story switch, mode,
 -- stage and difficulty (AntiAfkStory_<UserId>.json) are per account. The Story TEAM SLOT stays shared (Team slots dropdowns).
 -- Every other setting is saved exactly as before, in the one shared file.
+-- Game Lock
+if game.PlaceId ~= 127888232241302 then
+    return
+end
+
 --[[
     Anti AFK + Auto Summon + FPS limit (standalone, mobile friendly)
     Anti AFK and Auto Summon logic taken from Noxar (Anime Pixel Legends).
