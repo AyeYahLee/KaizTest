@@ -8,11 +8,6 @@
 -- Only the Elemental Rush switch, boss and Elemental Team Slot (AntiAfkElemRush_<UserId>.json) and the Auto Story switch, mode,
 -- stage and difficulty (AntiAfkStory_<UserId>.json) are per account. The Story TEAM SLOT stays shared (Team slots dropdowns).
 -- Every other setting is saved exactly as before, in the one shared file.
--- Game Lock
-if game.PlaceId ~= 127888232241302 then
-    return
-end
-
 --[[
     Anti AFK + Auto Summon + FPS limit (standalone, mobile friendly)
     Anti AFK and Auto Summon logic taken from Noxar (Anime Pixel Legends).
@@ -157,6 +152,15 @@ end
       - "x" needs two taps: the first turns it red for 2 seconds, the second unloads everything
     RightShift (PC) hides / shows the window (or the circle, if the window is minimized).
 ]]
+
+--========================--
+-- Game lock              --
+--========================--
+-- Only runs in this game. Anywhere else the script stops here: no window, no loops, no features, nothing is started.
+local ALLOWED_GAME_ID = 127888232241302
+if game.PlaceId ~= ALLOWED_GAME_ID and game.GameId ~= ALLOWED_GAME_ID then
+    return
+end
 
 if not game:IsLoaded() then game.Loaded:Wait() end
 
