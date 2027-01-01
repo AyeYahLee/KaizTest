@@ -1,6 +1,4 @@
-if game.PlaceId ~= 127888232241302 then return end
-
--- AntiAfk + AutoSummon | BUILD 2026-12-31f | Auto presses COLLECT on the WELCOME BACK (offline reward) popup | Auto Trade closes the TRADE COMPLETE popup (NICE!) by itself | Raid role "No Raid" (this account skips Raid, the others keep going) | Auto Story: plays the stage you pick (chapter, stage, difficulty from the game's own Shared.Story), then replays it or goes on | Auto Trade: separate Send / Accept player lists (shared by every clone) | Auto Guild Boss + Auto World Boss + one priority order for every fighting mode (see Prio)
+-- AntiAfk + AutoSummon | BUILD 2027-01-01a | NEW Fight style: the AUTO / MANUAL button is set per kind of fight (Raid MANUAL, Guild Boss AUTO by default) | Guild tab settings are SHARED by every clone (AntiAfkGuildShared.json), only the Guild Boss team slot stays per account | NEW Guild tab: Auto guild (check-in, claim quests / boss reward / chest / pass tiers, thank you, skill points) + Auto Guild Boss moved in from Modes | Auto presses COLLECT on the WELCOME BACK (offline reward) popup | Auto Trade closes the TRADE COMPLETE popup (NICE!) by itself | Raid role "No Raid" (this account skips Raid, the others keep going) | Auto Story: plays the stage you pick (chapter, stage, difficulty from the game's own Shared.Story), then replays it or goes on | Auto Trade: separate Send / Accept player lists (shared by every clone) | Auto Guild Boss + Auto World Boss + one priority order for every fighting mode (see Prio)
 -- Priority when several are on: 1 World Boss, 2 Boss Rush, 3 Guild Boss, 4 Elemental Rush, 5 Raid, 6 everything else. Guild Boss and World Boss
 -- use the shared team slots and the shared settings file like every other mode. Elemental Rush and Auto Story are the per-account ones.
 -- (build 2026-12-27f: Auto Elemental Rush (one boss, own team slot) + Infinite slot kept | its settings are saved per account
@@ -77,16 +75,43 @@ if game.PlaceId ~= 127888232241302 then return end
         Off = the team is never touched (then the boss's own slot from the game's Elemental Rush window is used)
       - only starts the boss when the game says the team fits (the whole team must have the element that beats the boss)
       - a lost run is simply tried again (it costs no key), a boss is never paused. When nothing is left to run it leaves
-        and goes back to what the account was doing (the same Resume as Boss Rush). Boss Rush goes before it, Raid and Story wait for it
+        and hands the account back (Story / Raid start themselves again). Boss Rush goes before it, Raid and Story wait for it
 
     GUILD BOSS / WORLD BOSS (Modes tab; marked GUILD / WORLD in the code)
       - Guild Boss: fights the week's guild boss with Guild "bossstart" / "bossquit" until the game says no fights are left (read from a spy log)
       - World Boss: joins every appearance (every 6 h, up for 1 h) with WorldBoss "fight". The fight's own messages were not in the log
         (he was dead during the probe), so it recognises a fight defensively and writes AntiAfkWorldBoss_<UserId>.log for the next build
       - both use their team slot from the shared Team slots dropdowns (Current = the team stays), save their switch in the shared file,
-        never abort a running fight, never touch a fight started by hand, and go back to the previous mode afterwards (Resume)
+        never abort a running fight, never touch a fight started by hand, and hand the account back to Infinite afterwards (Story / Raid restart themselves)
       - PRIORITY (Prio): 1 World Boss, 2 Boss Rush, 3 Guild Boss, 4 Elemental Rush, 5 Raid, 6 the rest. A running fight is finished first,
         then the higher mode goes next; lower modes stop between runs while a higher one is ready
+
+    GUILD TAB (Guild tab; marked GTAB in the code)
+      - Auto guild: one check every 30-600 s (default 60). It asks the game for the guild view (Guild \"view\"), reads what is claimable the
+        same way the game's own red dots do, and only then makes the same calls the buttons make:
+        \"checkin\", \"daily\" id, \"quest\" id, \"milestone\" id, \"bossclaim\", \"claim\" (chest), \"pass\" \"claim\" tier paidRow, \"pass\" \"after\",
+        \"thank\" userId and \"skill\" id. Every answer carries the fresh view, so the next claim is chosen from current data
+      - six switches pick what it does (check-in, quests, boss reward + chest, pass tiers, thank you, skill points). Skill points are off by
+        default: they are a choice for the whole guild and only the leader / co-leader may spend them
+      - nothing is ever spent: gems, Robux, boosts, treasury, chest donations, pass skips and the boss reset are never touched
+      - a refused claim is not tried again for 5 minutes. While a Guild Boss fight is on it waits. \"Claim now\" runs one check at once
+      - the Guild Boss switch, status and team slot moved here from the Modes tab (the Guild Boss itself is unchanged)
+      - the Guild tab settings are SHARED by every clone: the Auto guild switch, the check interval, the six "What it does" switches and
+        the skill branch are ONE file, AntiAfkGuildShared.json (and .bak.json), with no account id in it. A change in one account is taken
+        over by the clones that are running within about 5 seconds. A clone only writes when it changed something itself, and it re-reads
+        the file first, so it only overwrites the values it edited (a clone nobody touched never overwrites anything)
+      - the one per-account value is the Guild Boss team slot: AntiAfkGuildSlot_<UserId>.json (and .bak.json)
+      - first start of this build: the shared file is made from this account's old AntiAfkGuild_<UserId>.json (if it has one) and the
+        team slot is taken over once from the shared main file, where it used to be saved. CONFIG.GuildAutoStart is only used on the very first run
+
+    FIGHT STYLE (Modes tab, Fight style; marked FIGHT in the code)
+      - the top bar's AUTO / MANUAL button, per kind of fight: Infinite, Story, Boss Rush, Elemental Rush, Raid, World Boss, Guild Boss.
+        Each is "Leave as is", "AUTO" or "MANUAL". Defaults: Raid = MANUAL, Guild Boss = AUTO, the rest left alone
+      - read from the game's own UI code: the button sends Setting "auto" true / false. It is not the Raid / Story repeat flags
+      - the kind of fight is read from the Battle messages, so it also works for fights you start by hand. It is sent when a fight of that
+        kind starts; when the account goes to a kind set to "Leave as is", the value from before comes back (also when the script is
+        unloaded), unless you changed the button yourself meanwhile
+      - saved in the shared file like the Team slots
 
     SAVED SETTINGS (needs writefile + readfile in your executor)
       - the switches, Wait for chosen mythic (and its picks), Banner, Summon tier, Pull size, Keep gems,
@@ -101,6 +126,8 @@ if game.PlaceId ~= 127888232241302 then return end
         AntiAfkStory_<UserId>.json, so every clone keeps its own stage and its own on/off. The first start of this build copies what the
         shared file held into the account's own file once. The Story team slot is NOT in it: it stays in the shared file with the
         other Team slots. Everything else stays in the shared file
+      - the Guild tab is the other way round: its settings are one file for every clone (AntiAfkGuildShared.json) and only the Guild Boss
+        team slot is saved per account (AntiAfkGuildSlot_<UserId>.json). See GUILD TAB above
       - the next time the script starts it reads that file back
       - once the file exists it wins over the CONFIG auto-start values; delete the file to go back to them
       - the script itself does not run after a rejoin: put it in your executor's autoexec folder
@@ -163,6 +190,8 @@ local CONFIG = {
     ClaimTimeout = 15,                   -- seconds to wait for the server to answer a claim
     ClaimOffline = true,                 -- also claim the offline reward after joining (tries up to 3 times)
     ClaimGroup = true,                   -- also try the one-time group reward once per session
+    ClaimVip = true,                     -- also claim the daily VIP XP (the CLAIM +75 VIP XP button in the Shop; needs the VIP pass)
+    GuildAutoStart = true,               -- GTAB: Auto guild on when the script starts (first run only; it only claims free things)
     PopupAutoClose = true,               -- press COLLECT on the WELCOME BACK (offline reward) popup
     ReplayAutoStart = false,             -- REPLAY: Auto Play Again on when the script starts (first run only, see SaveSettings)
     ElemAutoStart = false,               -- ELEM: Auto Elemental Rush on when the script starts (first run only, per account)
@@ -1184,6 +1213,18 @@ function Claim.try(label, key, ...)
     return false
 end
 
+-- Shared.CrownTrack (the VIP track rules), loaded once in the background. returns (loaded, module)
+function Claim.track()
+    if Game.crownState == nil then
+        Game.crownState = "loading"
+        task.spawn(function()
+            Game.CrownTrack = requireGame("Shared.CrownTrack")
+            Game.crownState = "done"
+        end)
+    end
+    return Game.crownState == "done", Game.CrownTrack
+end
+
 -- one check. returns seconds to wait
 function Claim.check(isAlive)
     if Game.metaReady and not Game.Meta then
@@ -1271,11 +1312,41 @@ function Claim.check(isAlive)
         end
     end
 
+    -- the daily VIP XP (the Shop's CLAIM +75 VIP XP button), read from the game's own CrownUI / Shared.CrownTrack:
+    -- the button says CLAIM when CrownTrack.DailyAmount(crownXP, passOwn, crownClaimDay, day) is above 0 (0 = CLAIMED today,
+    -- VIP REQUIRED or MAX) and a tap sends ClaimDailyVipXP:InvokeServer(). Same test here, so the server is only called when it is ready
+    local vipSoon = false
+    if isAlive() and CONFIG.ClaimVip ~= false and os.clock() >= (Claim.blocked.vip or 0) then
+        local loaded, track = Claim.track()
+        if not loaded then
+            vipSoon = true -- the game's CrownTrack module is still loading: look again in a moment
+        else
+            local okAmount, amount = pcall(track.DailyAmount, data.crownXP, data.passOwn, data.crownClaimDay, data.day)
+            amount = okAmount and tonumber(amount) or 0
+            if amount > 0 then
+                local remote = Net.get("ClaimDailyVipXP") or ReplicatedStorage:FindFirstChild("ClaimDailyVipXP", true)
+                local result = remote and remote:IsA("RemoteFunction") and Net.invoke(remote, math.max(5, tonumber(CONFIG.ClaimTimeout) or 15))
+                if type(result) == "table" and result.ok == true then
+                    Claim.total = Claim.total + 1
+                    Claim.lastWhat, Claim.lastAt = "Daily VIP XP", os.clock()
+                    Claim.last = "Claimed Daily VIP XP (+" .. formatNumber(amount) .. ")"
+                    claimed = true
+                    Claim.blocked.vip = os.clock() + 30 -- time for the game's data to catch up
+                else
+                    Claim.blocked.vip = os.clock() + 300 -- refused or no answer: not again for 5 minutes
+                end
+            end
+        end
+    end
+
     if claimed then
         return 6 -- look again soon: one claim can unlock the next
     end
     if not (flags.daily or flags.missions or flags.milestones or flags.index) then
         Claim.last = "Nothing to claim"
+    end
+    if vipSoon then
+        return 3
     end
     return math.max(10, tonumber(CONFIG.ClaimEvery) or 30)
 end
@@ -3251,7 +3322,7 @@ end
 -- 0 = leave the team alone (the dropdowns call it "Current"). story / world / guild are new: Story is used by Auto Story replay,
 -- world and guild are used by Auto World Boss and Auto Guild Boss (GUILD / WORLD, below Elemental Rush)
 local Modes = { slots = { infinite = 0, rush = 0, raid = 0, story = 0, world = 0, guild = 0 } }
-local WBoss, GBoss -- WORLD / GUILD: defined below Elemental Rush, declared here so Resume can look at them
+local WBoss, GBoss -- WORLD / GUILD: defined below Elemental Rush, declared here so the observer (Resume) can look at them
 
 function Modes.slotMax()
     return math.max(1, math.floor(tonumber(Game.Defs and Game.Defs.TeamSlots) or 5))
@@ -3294,26 +3365,113 @@ function Modes.useSlot(slot)
 end
 
 --========================--
--- Resume: back to the previous mode after Boss Rush --
+-- Fight style (the AUTO button) --
 --========================--
--- Everything here belongs to ONE account (Player.UserId, never the HWID):
---   * the snapshot lives in this clone's own Lua state, plus its own file AntiAfkResume_<UserId>.json, so it survives a
---     rejoin. It is never written into the shared settings file, and a file is only used when its userId is this account's
---     and it is recent. Nothing is kept in getgenv or any table the clones could share.
---   * what the account is doing comes from the Battle messages (no polling). Checked in a spy log of the real game:
---     "state" / "wave" carry story = { stage, diff, wave, waves } in a Story stage; Story:InvokeServer("start", stage, diff)
---     starts one and answers { ok = true }. Boss Rush "leave" puts you back in Infinite by itself (so Infinite needs nothing).
---   * taken right BEFORE Boss Rush starts: mode, Story stage + difficulty, team slot, the Story auto setting.
---   * put back after the rush: team slot first, then the Story stage. 3 tries with growing waits, then it gives up.
--- NOT in the log (taken from another script, so watch the status line): "Story leave" and Setting "storyAuto".
+-- Checked in the game's own UI code (decompiled): the top bar's AUTO / MANUAL button sends Setting:FireServer("auto", true / false),
+-- and the value is read back as data.auto (false = MANUAL, anything else = AUTO). It is NOT the Raid / Story repeat flags (raidAuto,
+-- storyAuto): those are not touched here.
+-- What the account is doing comes from the Battle "state" / "wave" messages, read the same way Resume.observe reads them.
+-- Per kind of fight the pick is "leave" (do nothing), "auto" or "manual". It is sent when a fight of that kind starts. The value the
+-- player had before is put back when the account goes to a kind that is set to "leave" (and when the script is unloaded), unless the
+-- player changed the button by hand in the meantime.
+local Fight = {
+    kinds = { "infinite", "story", "rush", "erush", "raid", "wboss", "gboss" },
+    want = { infinite = "leave", story = "leave", rush = "leave", erush = "leave", raid = "manual", wboss = "leave", gboss = "auto" },
+    kind = nil,   -- what the account is doing now
+    base = nil,   -- the AUTO value before this script changed it (nil = this script has not changed it)
+    sent = nil,   -- the value this script sent last
+    conn = nil,
+}
+
+function Fight.signature()
+    local parts = {}
+    for _, kind in ipairs(Fight.kinds) do
+        parts[#parts + 1] = Fight.want[kind]
+    end
+    return table.concat(parts, ",")
+end
+
+-- the kind of fight a Battle message describes (nil = a "wave" message without a marker: nothing changed)
+function Fight.kindOf(kind, payload)
+    if payload.rush ~= nil then return "rush" end
+    if payload.erush ~= nil then return "erush" end
+    if payload.gboss ~= nil then return "gboss" end
+    if WBoss and WBoss.marks(payload) then return "wboss" end
+    if payload.raid ~= nil then return "raid" end
+    if type(payload.story) == "table" then return "story" end
+    if kind == "state" then return "infinite" end
+    return nil
+end
+
+-- true = AUTO, false = MANUAL, nil = the game's data is not there yet
+function Fight.current()
+    local data = Data.get()
+    if type(data) ~= "table" then return nil end
+    return data.auto ~= false
+end
+
+-- puts the button back the way it was before this script changed it (only if nobody touched it since)
+function Fight.restore()
+    local base, sent = Fight.base, Fight.sent
+    Fight.base, Fight.sent = nil, nil
+    if base == nil then return end
+    local now = Fight.current()
+    if now ~= nil and now == sent and now ~= base then
+        Modes.setting("auto", base)
+    end
+end
+
+function Fight.apply(kind)
+    local pick = Fight.want[kind] or "leave"
+    local now = Fight.current()
+    if now == nil then return end
+    if pick == "auto" or pick == "manual" then
+        local value = pick == "auto"
+        if now ~= value then
+            if Fight.base == nil then Fight.base = now end
+            Fight.sent = value
+            Modes.setting("auto", value)
+        end
+    elseif Fight.base ~= nil then
+        Fight.restore()
+    end
+end
+
+function Fight.onKind(kind)
+    if kind == nil or kind == Fight.kind then return end
+    Fight.kind = kind
+    pcall(Fight.apply, kind)
+    task.delay(2.5, function() -- the game's data may not be ready at the very first message: look once more
+        if App.alive and Fight.kind == kind then
+            pcall(Fight.apply, kind)
+        end
+    end)
+end
+
+function Fight.onBattle(kind, payload)
+    if (kind == "state" or kind == "wave") and type(payload) == "table" then
+        Fight.onKind(Fight.kindOf(kind, payload))
+    end
+end
+
+function Fight.start()
+    if Fight.conn then return end
+    local remote = Net.get("Battle")
+    if remote and remote:IsA("RemoteEvent") then
+        Fight.conn = connect(remote.OnClientEvent, Fight.onBattle)
+    end
+end
+
+--========================--
+-- Where the account is (observer only)
+--========================--
+-- What the account is doing comes from the Battle messages (no polling): "infinite", "story", "raid", "rush", ...
+-- Nothing is saved or restored any more (the old "return to the previous mode" snapshot is gone). A boss mode takes the
+-- account, fights, leaves to Infinite and hands it back (Resume.busy is true while it does). Auto Story / Auto Raid start
+-- themselves again when the account is idle and no higher mode wants it (Prio). Story.idle reads Resume.kind for that.
 local Resume = {
-    on = true,
-    kind = nil, story = nil,     -- what this account is doing now: "infinite", "story", "raid" or "rush"; story = { stage, diff }
-    snap = nil,                  -- what it was doing before Boss Rush
-    busy = false, retryAt = 0,
-    file = "AntiAfkResume_" .. tostring(Player.UserId) .. ".json",
-    fileOk = typeof(writefile) == "function" and typeof(readfile) == "function",
-    last = "",
+    kind = nil, story = nil,     -- what this account is doing now: "infinite", "story", "raid", "rush"...; story = { stage, diff }
+    busy = false,                -- a boss mode is handing the account back right now
 }
 
 function Resume.observe(kind, payload)
@@ -3361,96 +3519,7 @@ function Resume.observe(kind, payload)
     end
 end
 
-function Resume.describe(snap)
-    local text = "Infinite"
-    if snap.kind == "story" then
-        text = string.format("Story stage %d (difficulty %d)", snap.stage or 0, snap.diff or 0)
-    elseif snap.kind == "raid" then
-        text = "Raid"
-    end
-    if snap.slot and snap.slot >= 1 then
-        text = text .. string.format(", team slot %d", snap.slot)
-    end
-    return text
-end
-
-function Resume.save()
-    local snap = Resume.snap
-    if not (Resume.fileOk and snap) then return end
-    local okEncode, text = pcall(HttpService.JSONEncode, HttpService, {
-        userId = snap.userId, kind = snap.kind, stage = snap.stage, diff = snap.diff,
-        slot = snap.slot, storyAuto = snap.storyAuto, at = snap.at,
-    })
-    if okEncode then
-        pcall(writefile, Resume.file, text)
-    end
-end
-
-function Resume.clear()
-    Resume.snap = nil
-    Resume.retryAt = 0
-    if Resume.fileOk then
-        if typeof(delfile) == "function" then
-            pcall(delfile, Resume.file)
-        else
-            pcall(writefile, Resume.file, "{}")
-        end
-    end
-end
-
--- a snapshot left by an earlier run of THIS account (a restart or rejoin in the middle of a rush)
-function Resume.load()
-    if not Resume.fileOk then return end
-    if typeof(isfile) == "function" then
-        local okFile, exists = pcall(isfile, Resume.file)
-        if not (okFile and exists) then return end
-    end
-    local okRead, text = pcall(readfile, Resume.file)
-    if not (okRead and type(text) == "string") then return end
-    local okDecode, raw = pcall(HttpService.JSONDecode, HttpService, text)
-    if not (okDecode and type(raw) == "table") then return end
-    if tonumber(raw.userId) ~= Player.UserId then return end          -- only this account's own snapshot
-    if (tonumber(raw.at) or 0) < os.time() - 1800 then return end     -- and only a recent one
-    local kind = raw.kind
-    if kind ~= "infinite" and kind ~= "story" and kind ~= "raid" then return end
-    local snap = { userId = Player.UserId, kind = kind, at = tonumber(raw.at) }
-    snap.slot = type(raw.slot) == "number" and math.clamp(math.floor(raw.slot), 0, 9) or nil
-    if raw.storyAuto == true or raw.storyAuto == false or raw.storyAuto == "repeat" then
-        snap.storyAuto = raw.storyAuto
-    end
-    if kind == "story" then
-        local stage, diff = tonumber(raw.stage), tonumber(raw.diff)
-        if not (stage and diff) then return end
-        snap.stage, snap.diff = math.clamp(math.floor(stage), 1, 500), math.clamp(math.floor(diff), 1, 10)
-    end
-    Resume.snap = snap
-    Resume.last = "Found a saved " .. Resume.describe(snap) .. " from before"
-end
-
--- taken right before Boss Rush starts, never after it
-function Resume.capture()
-    if Resume.snap then return Resume.snap end
-    local data = Data.get()
-    local snap = {
-        userId = Player.UserId, kind = "infinite", at = os.time(),
-        slot = data and tonumber(data.teamSlot) or nil,
-    }
-    local auto = data and data.storyAuto
-    if auto == true or auto == false or auto == "repeat" then
-        snap.storyAuto = auto
-    end
-    if Resume.kind == "story" and Resume.story then
-        snap.kind, snap.stage, snap.diff = "story", Resume.story.stage, Resume.story.diff
-    elseif Resume.kind == "raid" then
-        snap.kind = "raid"
-    end
-    Resume.snap = snap
-    Resume.save()
-    Resume.last = "Saved before the rush: " .. Resume.describe(snap)
-    return snap
-end
-
--- a Story stage has to be left before a rush starts, and the game's own auto must not start the next one meanwhile
+-- a Story stage has to be left before a boss mode starts, and the game's own auto must not start the next one meanwhile
 function Resume.leaveStory()
     Modes.setting("storyAuto", false)
     local remote = Net.get("Story")
@@ -3461,54 +3530,6 @@ function Resume.leaveStory()
     task.wait(0.5)
 end
 
-function Resume.toStory(snap)
-    if Resume.kind == "story" then
-        return true -- already in a Story stage (this account's own loop started it): leave it alone
-    end
-    local remote = Net.get("Story")
-    if not (remote and remote:IsA("RemoteFunction")) then
-        return false, "no Story remote"
-    end
-    local data = Data.get()
-    if snap.storyAuto ~= nil and data and data.storyAuto ~= snap.storyAuto then
-        Modes.setting("storyAuto", snap.storyAuto)
-    end
-    local result, message = Net.invoke(remote, 8, "start", snap.stage, snap.diff)
-    if result and result.ok then
-        return true
-    end
-    return false, tostring((result and result.msg) or message or "refused")
-end
-
--- puts this account back: team slot first, then the mode. false = not yet (it tries again later, 3 times at most)
-function Resume.restore()
-    local snap = Resume.snap
-    if not snap then return true end
-    if os.clock() < Resume.retryAt then return false end
-    local slot = tonumber(snap.slot)
-    Modes.useSlot((slot and slot >= 1) and slot or Modes.slots.infinite)
-    local ok, why = true, nil
-    if snap.kind == "story" then
-        ok, why = Resume.toStory(snap)
-    end
-    -- Infinite: the game put us there itself. Raid: the raid loop starts it again when Auto Raid is on
-    if ok then
-        Resume.last = "Back to " .. Resume.describe(snap)
-        Resume.clear()
-        return true
-    end
-    snap.tries = (snap.tries or 0) + 1
-    if snap.tries >= 3 then
-        Resume.last = string.format("Could not return to %s (%s). Gave up after 3 tries", Resume.describe(snap), tostring(why))
-        Resume.clear()
-        return false
-    end
-    Resume.retryAt = os.clock() + (snap.tries == 1 and 10 or 30)
-    Resume.last = string.format("Return failed (%s), trying again (%d of 3)", tostring(why), snap.tries + 1)
-    return false
-end
-
-pcall(Resume.load)
 
 -- loads a game module once, in the background. returns (ready, module)
 function Modes.module(key, path)
@@ -3591,7 +3612,7 @@ local Rush = {
 --   * a mode never starts a fight, and never goes on between two runs, while a higher-ranked mode claims the account
 --   * a fight that is already running is never cut short by another mode: a higher-ranked mode waits for it to end. It says it is
 --     ready first, so the lower-ranked mode does not start its NEXT run in the meantime
---   * Raid and Story are not fights: as before, they are left when a boss mode starts and are put back afterwards (Resume)
+--   * Raid and Story are not fights: as before, they are left when a boss mode starts; Auto Story / Auto Raid start themselves again afterwards
 -- Nothing here talks to the game. It only reads the flags every mode keeps (on, active, ready, session, winding).
 local Prio = {
     order = { "world", "rush", "guild", "elem" },
@@ -3708,13 +3729,8 @@ function Rush.finish(info)
     Rush.waitUntil = os.clock() + 3
     local summary = string.format("Rush over (%s, boss %s of %s)",
         tostring(info.result or "?"), tostring(info.reached or "?"), tostring(info.of or "?"))
-    if Resume.on and Resume.snap then
-        pcall(Resume.restore) -- this account's own previous mode and team
-        Rush.last = summary .. ". " .. Resume.last
-    else
-        Rush.last = summary .. ". Back in Infinite"
-        Modes.useSlot(Modes.slots.infinite)
-    end
+    Rush.last = summary .. ". Back in Infinite"
+    Modes.useSlot(Modes.slots.infinite)
     Resume.busy = false
 end
 
@@ -3770,17 +3786,6 @@ function Rush.step()
         Rush.last = "Waiting for " .. above
         return 3
     end
-    if Resume.snap and not Resume.on then
-        Resume.clear()
-    end
-    if Resume.snap and not Prio.holder("rush") then
-        -- still owed from an earlier rush (a restart, a missed end message or a failed return): go back first
-        -- (an open Guild / World / Elemental session holds the snapshot on purpose: it is handled below)
-        if os.clock() >= Resume.retryAt then
-            pcall(Resume.restore)
-        end
-        return 3
-    end
     if os.clock() < Rush.waitUntil then return 2 end
     local ready, module = Rush.module()
     if not ready then
@@ -3808,17 +3813,12 @@ function Rush.step()
         Rush.last = "Waiting for " .. holder .. " to step aside"
         return 1.5
     end
-    if Resume.on and not Resume.kind and os.clock() - Rush.attachedAt < 15 then
-        Rush.last = "Detecting what this account is doing"
-        return 2
-    end
-    local snap = Resume.on and Resume.capture() or nil
     if Raid.on and (Raid.active or Group.party) then
         Rush.last = "Leaving the raid for Boss Rush"
         Raid.leave()
         task.wait(1.5)
     end
-    if snap and snap.kind == "story" then
+    if Resume.kind == "story" then
         Resume.leaveStory()
     end
     local switched = Modes.useSlot(Modes.slots.rush)
@@ -3830,11 +3830,7 @@ function Rush.step()
     end
     Rush.last = "Boss Rush: " .. tostring((result and result.msg) or message or "refused")
     Rush.waitUntil = os.clock() + 60
-    if Resume.snap then
-        pcall(Resume.restore) -- nothing changed in the end: put the account back where it was
-    else
-        Modes.useSlot(Modes.slots.infinite)
-    end
+    Modes.useSlot(Modes.slots.infinite)
     return 5
 end
 
@@ -3866,9 +3862,6 @@ end
 
 function Rush.statusText()
     local text = string.format("%s  |  rushes started: %d", Rush.last, Rush.runs)
-    if Resume.last ~= "" then
-        text = text .. "\nReturn: " .. Resume.last
-    end
     return text
 end
 
@@ -4097,7 +4090,7 @@ function Elem.attach()
     Elem.conn = connect(remote.OnClientEvent, function(kind, payload)
         if type(payload) ~= "table" then return end
         if kind == "state" or kind == "wave" then
-            Resume.observe(kind, payload) -- what the account is doing (Infinite / Story / Raid), so "Detecting" ends within a wave or two
+            Resume.observe(kind, payload) -- what the account is doing (Infinite / Story / Raid)
         end
         if kind ~= "state" then return end
         local erush = payload.erush
@@ -4133,13 +4126,8 @@ function Elem.endSession(reason)
         task.wait(0.5)
     end
     Elem.active = false
-    if Resume.on and Resume.snap then
-        pcall(Resume.restore) -- this account's own previous mode and team
-        Elem.last = reason .. ". " .. Resume.last
-    else
-        Modes.useSlot(Modes.slots.infinite)
-        Elem.last = reason .. ". Back in Infinite"
-    end
+    Modes.useSlot(Modes.slots.infinite)
+    Elem.last = reason .. ". Back in Infinite"
     Resume.busy = false
 end
 
@@ -4200,24 +4188,6 @@ function Elem.step()
         return 5
     end
 
-    if not Elem.session and not resultUp then
-        -- still owed from an earlier session (a restart or rejoin in the middle): go back first
-        if Resume.snap and not Resume.on then
-            Resume.clear()
-        end
-        if Resume.snap then
-            local holder = Prio.holder("elem") -- GUILD / WORLD: another mode's open session holds it on purpose
-            if holder then
-                Elem.last = "Waiting for " .. holder
-                return 3
-            end
-            if os.clock() >= Resume.retryAt then
-                pcall(Resume.restore)
-            end
-            return 3
-        end
-    end
-
     local remote = Net.get("Elem")
     if not (remote and remote:IsA("RemoteFunction")) then
         Elem.last = "No Elem remote found"
@@ -4247,22 +4217,14 @@ function Elem.step()
     end
     Elem.ready = true
 
-    local captured = false
     if not Elem.session then
         -- coming from Infinite, Story or a raid
-        if Resume.on and not Resume.kind and os.clock() - Elem.attachedAt < 15 then
-            Elem.last = "Detecting what this account is doing"
-            return 2
-        end
-        local hadSnap = Resume.snap ~= nil
-        local snap = Resume.on and Resume.capture() or nil
-        captured = snap ~= nil and not hadSnap
         if Raid.on and (Raid.active or Group.party) then
             Elem.last = "Leaving the raid for Elemental Rush"
             Raid.leave()
             task.wait(1.5)
         end
-        if snap and snap.kind == "story" then
+        if Resume.kind == "story" then
             Resume.leaveStory()
         end
     elseif resultUp and key ~= Elem.lastKey then
@@ -4277,9 +4239,6 @@ function Elem.step()
         Elem.fails = Elem.fails + 1
         Elem.last = string.format("Team slot %d could not be equipped (is it empty?)", Elem.slot)
         Elem.waitUntil = os.clock() + (Elem.fails >= 3 and 60 or 20)
-        if captured and Resume.snap then
-            pcall(Resume.restore) -- nothing changed in the end: put the account back where it was
-        end
         return 3
     end
 
@@ -4304,9 +4263,6 @@ function Elem.step()
     Elem.fails = Elem.fails + 1
     Elem.last = "Elemental Rush: " .. tostring((result and result.msg) or message or "refused")
     Elem.waitUntil = os.clock() + (Elem.fails >= 3 and 60 or 20)
-    if captured and Resume.snap then
-        pcall(Resume.restore) -- nothing changed in the end: put the account back where it was
-    end
     return 3
 end
 
@@ -4420,7 +4376,7 @@ function GBoss.attach()
     GBoss.conn = connect(remote.OnClientEvent, function(kind, payload)
         if type(payload) ~= "table" then return end
         if kind == "state" or kind == "wave" then
-            Resume.observe(kind, payload) -- what the account is doing, so "Detecting" ends within a wave or two
+            Resume.observe(kind, payload) -- what the account is doing
         end
         if kind == "state" then
             if payload.gboss ~= nil then
@@ -4513,13 +4469,8 @@ function GBoss.endSession(reason)
             task.wait(0.5)
         end
         GBoss.active = false
-        if Resume.on and Resume.snap then
-            pcall(Resume.restore) -- this account's own previous mode and team
-            GBoss.last = reason .. ". " .. Resume.last
-        else
-            Modes.useSlot(Modes.slots.infinite)
-            GBoss.last = reason .. ". Back in Infinite"
-        end
+        Modes.useSlot(Modes.slots.infinite)
+        GBoss.last = reason .. ". Back in Infinite"
     end)
     Resume.busy = false -- always reset, so no other mode is ever left waiting for it
     if not ok then GBoss.last = "Error while handing the account back: " .. tostring(err) end
@@ -4611,30 +4562,13 @@ function GBoss.step()
     end
 
     -- coming from Infinite, Story or a raid (the same steps as Boss Rush)
-    local captured = false
     if not GBoss.session then
-        if Resume.on and not Resume.kind and os.clock() - GBoss.attachedAt < 15 then
-            GBoss.last = "Detecting what this account is doing"
-            return 2
-        end
-        if Resume.snap and not Resume.on then
-            Resume.clear()
-        end
-        if Resume.snap then
-            -- still owed from an earlier session (a restart or a failed return): go back first
-            if os.clock() >= Resume.retryAt then
-                pcall(Resume.restore)
-            end
-            return 3
-        end
-        local snap = Resume.on and Resume.capture() or nil
-        captured = snap ~= nil
         if Raid.on and (Raid.active or Group.party) then
             GBoss.last = "Leaving the raid for the Guild Boss"
             Raid.leave()
             task.wait(1.5)
         end
-        if snap and snap.kind == "story" then
+        if Resume.kind == "story" then
             Resume.leaveStory()
         end
     end
@@ -4643,9 +4577,6 @@ function GBoss.step()
         GBoss.fails = GBoss.fails + 1
         GBoss.last = string.format("Team slot %d could not be equipped (is it empty?)", Modes.slots.guild)
         GBoss.waitUntil = os.clock() + (GBoss.fails >= 3 and 60 or 20)
-        if captured and Resume.snap then
-            pcall(Resume.restore)
-        end
         return 3
     end
 
@@ -4670,9 +4601,6 @@ function GBoss.step()
     GBoss.last = "Guild Boss: " .. tostring((result and result.msg) or message or "refused")
     GBoss.tries = nil -- ask the game how many fights are left before the next try
     GBoss.waitUntil = os.clock() + (GBoss.fails >= 3 and 60 or 20)
-    if captured and Resume.snap then
-        pcall(Resume.restore) -- nothing changed in the end: put the account back where it was
-    end
     return 3
 end
 
@@ -4965,13 +4893,8 @@ function WBoss.endSession(reason)
     local ok, err = pcall(function()
         task.wait(0.5)
         WBoss.active, WBoss.over = false, false
-        if Resume.on and Resume.snap then
-            pcall(Resume.restore) -- this account's own previous mode and team
-            WBoss.last = reason .. ". " .. Resume.last
-        else
-            Modes.useSlot(Modes.slots.infinite)
-            WBoss.last = reason .. ". Back in Infinite"
-        end
+        Modes.useSlot(Modes.slots.infinite)
+        WBoss.last = reason .. ". Back in Infinite"
     end)
     Resume.busy = false -- always reset, so no other mode is ever left waiting for it
     if not ok then WBoss.last = "Error while handing the account back: " .. tostring(err) end
@@ -5082,29 +5005,13 @@ function WBoss.step()
         return 1.5
     end
 
-    local captured = false
     if not WBoss.session then
-        if Resume.on and not Resume.kind and os.clock() - WBoss.attachedAt < 15 then
-            WBoss.last = "Detecting what this account is doing"
-            return 2
-        end
-        if Resume.snap and not Resume.on then
-            Resume.clear()
-        end
-        if Resume.snap then
-            if os.clock() >= Resume.retryAt then
-                pcall(Resume.restore)
-            end
-            return 3
-        end
-        local snap = Resume.on and Resume.capture() or nil
-        captured = snap ~= nil
         if Raid.on and (Raid.active or Group.party) then
             WBoss.last = "Leaving the raid for the World Boss"
             Raid.leave()
             task.wait(1.5)
         end
-        if snap and snap.kind == "story" then
+        if Resume.kind == "story" then
             Resume.leaveStory()
         end
     end
@@ -5113,9 +5020,6 @@ function WBoss.step()
         WBoss.fails = WBoss.fails + 1
         WBoss.last = string.format("Team slot %d could not be equipped (is it empty?)", Modes.slots.world)
         WBoss.waitUntil = os.clock() + (WBoss.fails >= 3 and 60 or 20)
-        if captured and Resume.snap then
-            pcall(Resume.restore)
-        end
         return 3
     end
 
@@ -5146,9 +5050,6 @@ function WBoss.step()
         WBoss.doneWindow = WBoss.windowNo -- the game keeps refusing: leave this boss alone
     end
     WBoss.waitUntil = os.clock() + (WBoss.fails >= 2 and 30 or 10)
-    if captured and Resume.snap then
-        pcall(Resume.restore)
-    end
     return 3
 end
 
@@ -5259,7 +5160,7 @@ end
 
 -- true while something else is in charge of the team
 function Modes.infBusy()
-    if Resume.busy or Resume.snap then return true end
+    if Resume.busy then return true end
     if Raid.on or Group.party then return true end
     if Rush.on and (Rush.active or Rush.ready) then return true end
     if Elem.on and (Elem.session or Elem.active or Elem.ready) then return true end
@@ -6911,7 +6812,7 @@ function Story.idle()
     if not Story.on or Story.busy then return 5 end
     local now = os.clock()
     if now < Story.waitUntil or now - Story.endedAt < 6 then return 3 end
-    if Resume.kind ~= "infinite" or Resume.snap or Resume.busy or Raid.on then return 5 end
+    if Resume.kind ~= "infinite" or Resume.busy or Raid.on then return 5 end
     if Prio.blocker("other") then return 5 end
     local locked = Story.check(Story.stage, Story.diff)
     if locked then
@@ -7130,7 +7031,8 @@ function Save.load()
         slotRaid = type(raw.slotRaid) == "number" and math.clamp(math.floor(raw.slotRaid), 0, 9) or nil,
         slotStory = type(raw.slotStory) == "number" and math.clamp(math.floor(raw.slotStory), 0, 9) or nil,
         slotWorld = type(raw.slotWorld) == "number" and math.clamp(math.floor(raw.slotWorld), 0, 9) or nil,
-        slotGuild = type(raw.slotGuild) == "number" and math.clamp(math.floor(raw.slotGuild), 0, 9) or nil,
+        slotGuild = type(raw.slotGuild) == "number" and math.clamp(math.floor(raw.slotGuild), 0, 9) or nil, -- GTAB: only read, for the one-time take-over into the account's own slot file (GTab.applySaved); no longer written here
+        fightStyle = type(raw.fightStyle) == "table" and raw.fightStyle or nil, -- FIGHT: AUTO / MANUAL per kind of fight
         raid = cleanBool(raw.autoRaid),
         raidBosses = cleanList(raw.raidBosses, nil, 20),
         raidDiffs = cleanList(raw.raidDiffs, nil, 3),
@@ -7141,7 +7043,6 @@ function Save.load()
         crestKeep = type(raw.crestKeep) == "number" and math.clamp(math.floor(raw.crestKeep), 0, 1000000) or nil,
         crestManual = cleanBool(raw.crestManual),
         crestUpgrade = cleanBool(raw.crestUpgrade),
-        resume = cleanBool(raw.resume),
         storyReplay = cleanBool(raw.autoStoryReplay), -- STORY: only read for the one-time take-over into the account's own file (Story.applySaved); no longer written here
         storyMode = raw.storyMode == "next" and "next" or ((raw.storyMode == "repeat" or raw.storyMode == "chosen") and "repeat" or nil),
         storyStage = type(raw.storyStage) == "number" and math.clamp(math.floor(raw.storyStage), 1, 500) or nil,
@@ -7201,7 +7102,7 @@ function Save.signature()
         tostring(Modes.slots.raid),
         tostring(Modes.slots.story),
         tostring(Modes.slots.world),
-        tostring(Modes.slots.guild),
+        Fight.signature(), -- FIGHT
         tostring(Raid.want),
         table.concat(sortedCopy(Raid.bosses), ","),
         table.concat(sortedCopy(Raid.diffs), ","),
@@ -7210,7 +7111,6 @@ function Save.signature()
         tostring(Crest.keep),
         tostring(Crest.manual),
         tostring(Crest.upgrade),
-        tostring(Resume.on),
         tostring(Ui.bubbleX),
         tostring(Ui.bubbleY),
         table.concat(sortedCopy(Crest.picked), ","),
@@ -7276,7 +7176,7 @@ function Save.flush()
             slotRaid = Modes.slots.raid,
             slotStory = Modes.slots.story,
             slotWorld = Modes.slots.world,
-            slotGuild = Modes.slots.guild,
+            fightStyle = Fight.want, -- FIGHT
             autoRaid = Raid.want,
             raidBosses = sortedCopy(Raid.bosses),
             raidDiffs = sortedCopy(Raid.diffs),
@@ -7285,7 +7185,6 @@ function Save.flush()
             crestKeep = Crest.keep,
             crestManual = Crest.manual,
             crestUpgrade = Crest.upgrade,
-            resume = Resume.on,
             bubbleX = Ui.bubbleX,
             bubbleY = Ui.bubbleY,
             crestHeroes = sortedCopy(Crest.picked),
@@ -7578,6 +7477,663 @@ function Trade.loadLists()
 end
 
 --========================--
+-- Guild tab              --
+--========================--
+-- GTAB: everything the game's own Guild window lets you tap, done for you. Read from its decompiled scripts.
+--   Remotes.Guild (RemoteFunction):
+--     ("view")                          -> { ok, checked, checkIn, guild = { pass, quests, milestones, boss, chest, skills, skillPoints, canSkill, home } }
+--     ("checkin")                       the daily check-in (gems, guild tokens, flames)
+--     ("pass", "daily", id, nil)        one Reaper Pass daily: checkin / boss / wins / all (the game's Pass.Call adds "pass"; seen in a spy log)
+--     ("quest", id)                     one weekly guild quest
+--     ("milestone", id)                 one guild milestone
+--     ("bossclaim")                     the daily Guild Boss reward
+--     ("claim")                         the guild chest, once it is full
+--     ("pass", "claim", tier, paidRow)  one Reaper Pass tier (paidRow false = free row, true = paid row)
+--     ("pass", "after", nil, nil)       the tokens after the last tier
+--     ("thank", userId)                 THANK YOU on a guild log entry
+--     ("skill", id)                     one guild skill point (leader / co-leader only)
+-- Every action answers { ok, msg, view }, so the next claim is chosen from the fresh view, not from a stale one.
+-- What is claimable is read from that view (the same tests the game uses for its red dots), so nothing is sent while nothing is ready.
+-- Nothing is ever spent: gems, Robux, boosts, treasury, chest donations, pass skips and the boss reset are never touched.
+-- A refused claim is not tried again for 5 minutes (a refused thank you for an hour). One check at a time, a few calls per check.
+-- The Guild Boss fight (GBoss, above) stays its own module: it only moved into this tab. While one of its fights is on, this waits.
+-- Saved: the settings of this tab are ONE file for every clone (AntiAfkGuildShared.json), only the Guild Boss team slot is per account
+-- (AntiAfkGuildSlot_<UserId>.json). Written only when something changed, see "saving" below.
+local GTab = {
+    on = false,
+    busy = false,
+    opt = { checkin = true, quests = true, rewards = true, pass = true, thank = true, skills = false },
+    interval = 60,       -- seconds between checks (30 - 600)
+    skillFirst = "power", -- which skill branch gets the points first
+    view = nil,          -- the last view the game sent (a check, or the answer of a claim)
+    blocked = {},        -- key -> os.clock() before which that claim is not tried again
+    total = 0,           -- claims that worked since the script started
+    lastWhat = nil, lastAt = 0,
+    last = "Auto guild is off",
+    savedOn = nil,       -- the switch as saved last time (nil = no file yet)
+    armed = false,
+}
+-- the OLD per-account file of earlier builds: only read, once, when there is no shared file yet
+GTab.file = "AntiAfkGuild_" .. tostring(Player.UserId) .. ".json"
+GTab.backup = "AntiAfkGuild_" .. tostring(Player.UserId) .. ".bak.json"
+GTab.keys = { "checkin", "quests", "rewards", "pass", "thank", "skills" }
+GTab.options = {
+    { "checkin", "Check in", "The daily check-in: gems, guild tokens, flames" },
+    { "quests", "Claim quests", "Daily, weekly and milestone rewards" },
+    { "rewards", "Claim boss reward + chest", "The daily boss reward and the guild chest" },
+    { "pass", "Claim pass tiers", "Free tiers, and the paid row if you own it" },
+    { "thank", "Say thank you", "To guildmates who helped the guild" },
+    { "skills", "Spend skill points", "Leader / co-leader only, a choice for the whole guild" },
+}
+GTab.SKILL_MAX = 5
+GTab.PASS_TIERS = 30
+GTab.BRANCHES = { "power", "loot", "boss" }
+GTab.SKILLS = { -- from Shared.Guild: in a branch a skill needs the one above it at the maximum first
+    power = { { "tough", "Tough" }, { "strong", "Strong" }, { "front", "Front line" }, { "back", "Back line" }, { "bighits", "Big hits" } },
+    loot = { { "gemrush", "Gem rush" }, { "learner", "Fast learner" }, { "orefinder", "Ore finder" }, { "stonefinder", "Stone finder" }, { "arena", "Arena ready" } },
+    boss = { { "breaker", "Boss breaker" }, { "faststart", "Fast start" }, { "meteor", "Meteor" }, { "moretime", "More time" }, { "morefights", "More fights" } },
+}
+
+function GTab.remote()
+    local remote = Net.get("Guild")
+    if remote and remote:IsA("RemoteFunction") then
+        return remote
+    end
+    return nil
+end
+
+function GTab.inGuild(data)
+    return type(data) == "table" and type(data.guild) == "string" and data.guild ~= ""
+end
+
+-- the table's tables, in order (the game sends lists as arrays; this also copes with a keyed table)
+function GTab.entries(list)
+    local out = {}
+    if type(list) == "table" then
+        for _, item in pairs(list) do
+            if type(item) == "table" then
+                out[#out + 1] = item
+            end
+        end
+    end
+    return out
+end
+
+function GTab.reached(entry)
+    return (tonumber(entry.have) or 0) >= (tonumber(entry.goal) or math.huge) and not entry.got
+end
+
+-- the Reaper Pass dailies that are done and not claimed yet (Base.DailyWaiting)
+function GTab.dailyReady(g)
+    local out = {}
+    local pass = g.pass
+    if type(pass) == "table" and not pass.paused then
+        for _, entry in ipairs(GTab.entries(pass.daily)) do
+            if entry.id ~= nil and GTab.reached(entry) then
+                out[#out + 1] = entry
+            end
+        end
+        -- "all" (ALL GUILD QUESTS) goes last: it needs the others claimed first
+        table.sort(out, function(a, b)
+            local aLast, bLast = a.id == "all", b.id == "all"
+            if aLast ~= bLast then
+                return bLast
+            end
+            return tostring(a.id) < tostring(b.id)
+        end)
+    end
+    return out
+end
+
+-- the weekly guild quests (Base.WeeklyWaiting: a quest with a minimum part also needs your own part)
+function GTab.weeklyReady(g)
+    local out = {}
+    local quests = g.quests
+    if type(quests) == "table" then
+        for _, entry in ipairs(GTab.entries(quests.list)) do
+            local part = tonumber(entry.part)
+            local mineOk = not part or (tonumber(entry.mine) or 0) >= part
+            if entry.id ~= nil and GTab.reached(entry) and mineOk then
+                out[#out + 1] = entry
+            end
+        end
+    end
+    return out
+end
+
+function GTab.milestoneReady(g)
+    local out = {}
+    for _, entry in ipairs(GTab.entries(g.milestones)) do
+        if entry.id ~= nil and GTab.reached(entry) then
+            out[#out + 1] = entry
+        end
+    end
+    return out
+end
+
+-- bit `tier` of a claim mask (fr = free row, pr = paid row)
+function GTab.bit(mask, tier)
+    return math.floor((tonumber(mask) or 0) / 2 ^ (tier - 1)) % 2 == 1
+end
+
+-- pass tiers that can be taken: { { tier, paid } ... }, whether the after-tier tokens are waiting, and mythic picks waiting
+function GTab.passReady(g)
+    local out, after, picks = {}, false, 0
+    local pass = g.pass
+    if type(pass) ~= "table" or pass.paused then
+        return out, after, picks
+    end
+    local tier = math.floor(tonumber(pass.tier) or 0)
+    for t = 1, math.min(tier, 60) do
+        if not GTab.bit(pass.fr, t) then
+            out[#out + 1] = { tier = t, paid = false }
+        end
+        if pass.paid and pass.paidOn and not GTab.bit(pass.pr, t) then
+            out[#out + 1] = { tier = t, paid = true }
+        end
+    end
+    if tier >= GTab.PASS_TIERS and (tonumber(pass.per) or 0) > 0 then
+        local owed = tonumber(pass.after) or 0
+        after = (tonumber(pass.af) or 0) < owed or (pass.paid and (tonumber(pass.ap) or 0) < owed) or false
+    end
+    picks = math.floor(tonumber(pass.picks) or 0)
+    return out, after, picks
+end
+
+-- guildmates (user ids) with a log entry we have not thanked yet (the game shows THANK YOU on those)
+function GTab.thankTargets(g)
+    local out, seen = {}, {}
+    local home = g.home
+    if type(home) ~= "table" then
+        return out
+    end
+    local thanked = type(home.thanked) == "table" and home.thanked or {}
+    for _, entry in pairs(type(home.log) == "table" and home.log or {}) do
+        local id = type(entry) == "table" and tonumber(entry.u) or nil
+        if id and id ~= Player.UserId and not seen[id] and thanked[tostring(id)] ~= true then
+            seen[id] = true
+            out[#out + 1] = id
+        end
+    end
+    return out
+end
+
+-- the one skill that gets the next point: the first one not at the maximum in the picked branch, then the other branches
+function GTab.nextSkill(g)
+    if g.canSkill ~= true or (tonumber(g.skillPoints) or 0) <= 0 then
+        return nil
+    end
+    local levels = type(g.skills) == "table" and g.skills or {}
+    local order = { GTab.skillFirst }
+    for _, branch in ipairs(GTab.BRANCHES) do
+        if branch ~= GTab.skillFirst then
+            order[#order + 1] = branch
+        end
+    end
+    for _, branch in ipairs(order) do
+        for _, skill in ipairs(GTab.SKILLS[branch] or {}) do
+            local level = math.floor(tonumber(levels[skill[1]]) or 0)
+            if level < GTab.SKILL_MAX then
+                if os.clock() >= (GTab.blocked["skill:" .. skill[1]] or 0) then
+                    return skill[1], skill[2]
+                end
+                break -- this branch is stuck behind a refused skill: try the next branch
+            end
+        end
+    end
+    return nil
+end
+
+-- one Guild call. true = the server said ok. The fresh view in its answer replaces the one we hold
+function GTab.send(label, key, ...)
+    if os.clock() < (GTab.blocked[key] or 0) then
+        return false
+    end
+    local remote = GTab.remote()
+    if not remote then
+        GTab.last = "No Guild remote found"
+        GTab.blocked[key] = os.clock() + 300
+        return false
+    end
+    local result, message = Net.invoke(remote, 15, ...)
+    if not result then
+        GTab.last = string.format("%s: no answer (%s)", label, tostring(message))
+        GTab.blocked[key] = os.clock() + 120
+        return false
+    end
+    if type(result.view) == "table" and result.view.ok == true then
+        GTab.view = result.view
+    end
+    if result.ok == true then
+        GTab.total = GTab.total + 1
+        GTab.lastWhat, GTab.lastAt = label, os.clock()
+        GTab.last = "Claimed " .. label
+        GTab.blocked[key] = os.clock() + 4 -- time for the game's data to catch up
+        return true
+    end
+    GTab.last = string.format("%s refused: %s", label, string.upper(tostring(result.msg or "no reason given")))
+    GTab.blocked[key] = os.clock() + 300
+    return false
+end
+
+-- asks the game for the guild view. returns the view, or nil and why
+function GTab.fetch()
+    local remote = GTab.remote()
+    if not remote then
+        return nil, "No Guild remote found"
+    end
+    local result, message = Net.invoke(remote, 10, "view")
+    if result and result.ok == true and type(result.guild) == "table" then
+        GTab.view = result
+        return result
+    end
+    return nil, tostring((result and result.msg) or message or "the guild did not answer")
+end
+
+-- one check. returns the seconds to wait
+function GTab.cycle(isAlive)
+    if GBoss.active or GBoss.over or GBoss.closing then
+        GTab.last = "A Guild Boss fight is on, waiting"
+        return 8
+    end
+    local data = Data.get()
+    if not data then
+        GTab.last = "Waiting for your account data"
+        return 3
+    end
+    if not GTab.inGuild(data) then
+        GTab.view = nil
+        GTab.last = "You are not in a guild"
+        return 60
+    end
+    local view, why = GTab.fetch()
+    if not view then
+        GTab.last = "Guild: " .. tostring(why)
+        return 30
+    end
+    local g = view.guild
+    local did, calls = false, 0
+
+    -- one claim: at most 14 calls per check, a short pause after each, and the view is refreshed from the answer
+    local function act(label, key, ...)
+        if not isAlive() or calls >= 14 or os.clock() < (GTab.blocked[key] or 0) then
+            return false
+        end
+        calls = calls + 1
+        local ok = GTab.send(label, key, ...)
+        task.wait(0.5)
+        if ok then
+            did = true
+        end
+        local fresh = GTab.view
+        if type(fresh) == "table" and type(fresh.guild) == "table" then
+            view, g = fresh, fresh.guild
+        end
+        return ok
+    end
+
+    if GTab.opt.checkin and view.checked ~= true then
+        act("Check-in", "checkin", "checkin")
+    end
+
+    if GTab.opt.quests then
+        for _, entry in ipairs(GTab.dailyReady(g)) do
+            act("Daily " .. tostring(entry.id), "daily:" .. tostring(entry.id), "pass", "daily", entry.id, nil)
+        end
+        for _, entry in ipairs(GTab.weeklyReady(g)) do
+            act("Weekly quest " .. tostring(entry.id), "quest:" .. tostring(entry.id), "quest", entry.id)
+        end
+        for _, entry in ipairs(GTab.milestoneReady(g)) do
+            act("Milestone " .. tostring(entry.id), "milestone:" .. tostring(entry.id), "milestone", entry.id)
+        end
+    end
+
+    if GTab.opt.rewards then
+        if type(g.boss) == "table" and g.boss.claim == true then
+            act("Guild Boss reward", "bossclaim", "bossclaim")
+        end
+        if type(g.chest) == "table" and g.chest.claim == true then
+            act("Guild chest", "claim", "claim")
+        end
+    end
+
+    if GTab.opt.pass then
+        local tiers, after = GTab.passReady(g)
+        for index, item in ipairs(tiers) do
+            if index > 6 then break end -- the rest next time
+            act(string.format("Pass tier %d%s", item.tier, item.paid and " (paid)" or ""),
+                string.format("pass:%d:%s", item.tier, item.paid and "p" or "f"), "pass", "claim", item.tier, item.paid)
+        end
+        if after then
+            act("Pass bonus tokens", "passafter", "pass", "after", nil, nil)
+        end
+    end
+
+    if GTab.opt.thank then
+        for index, userId in ipairs(GTab.thankTargets(g)) do
+            if index > 3 then break end
+            local key = "thank:" .. tostring(userId)
+            if not act("Thank you", key, "thank", userId) then
+                GTab.blocked[key] = math.max(GTab.blocked[key] or 0, os.clock() + 3600) -- never ask again soon for this one
+            end
+        end
+    end
+
+    if GTab.opt.skills then
+        local id, name = GTab.nextSkill(g)
+        if id then
+            act("Skill " .. tostring(name), "skill:" .. id, "skill", id)
+        end
+    end
+
+    if did then
+        return 6 -- look again soon: one claim can unlock the next
+    end
+    if calls == 0 then
+        GTab.last = "Nothing to claim"
+    end
+    return math.clamp(math.floor(tonumber(GTab.interval) or 60), 30, 600)
+end
+
+-- the "Claim now" button: one check right away, also while Auto guild is off
+function GTab.claimNow()
+    if GTab.busy then
+        return
+    end
+    GTab.busy = true
+    GTab.last = "Checking..."
+    task.spawn(function()
+        local ok, result = pcall(GTab.cycle, function() return App.alive end)
+        GTab.busy = false
+        if not ok then
+            GTab.last = "Error: " .. tostring(result)
+        end
+    end)
+end
+
+function GTab.setOn(on)
+    on = on and true or false
+    if GTab.on == on then return end
+    GTab.on = on
+    if not on then
+        stopLoop("gtab")
+        GTab.last = "Auto guild is off"
+        return
+    end
+    GTab.last = "Starting..."
+    startLoop("gtab", function(isAlive)
+        sleep(3, isAlive) -- let the game finish loading
+        while isAlive() and GTab.on do
+            local pause = 5
+            if not GTab.busy then
+                GTab.busy = true
+                local ok, result = pcall(GTab.cycle, isAlive)
+                GTab.busy = false
+                if ok then
+                    pause = tonumber(result) or 30
+                else
+                    GTab.last = "Error: " .. tostring(result)
+                    pause = 30
+                end
+            end
+            sleep(pause, isAlive)
+        end
+    end)
+end
+
+-- what is waiting right now, read from the last view (no call to the game)
+function GTab.waitingText()
+    local view = GTab.view
+    local g = type(view) == "table" and view.guild or nil
+    if type(g) ~= "table" then
+        return "-"
+    end
+    local parts = {}
+    if view.checked ~= true then
+        parts[#parts + 1] = "check-in"
+    end
+    local quests = #GTab.dailyReady(g) + #GTab.weeklyReady(g) + #GTab.milestoneReady(g)
+    if quests > 0 then
+        parts[#parts + 1] = quests .. (quests == 1 and " quest" or " quests")
+    end
+    local rewards = 0
+    if type(g.boss) == "table" and g.boss.claim == true then rewards = rewards + 1 end
+    if type(g.chest) == "table" and g.chest.claim == true then rewards = rewards + 1 end
+    if rewards > 0 then
+        parts[#parts + 1] = rewards .. (rewards == 1 and " reward" or " rewards")
+    end
+    local tiers, after, picks = GTab.passReady(g)
+    if #tiers > 0 or after then
+        parts[#parts + 1] = #tiers .. " pass tier" .. (#tiers == 1 and "" or "s")
+    end
+    if picks > 0 then
+        parts[#parts + 1] = "mythic pick (by hand)"
+    end
+    local thanks = #GTab.thankTargets(g)
+    if thanks > 0 then
+        parts[#parts + 1] = thanks .. " thank you" .. (thanks == 1 and "" or "s")
+    end
+    if #parts == 0 then
+        return "Nothing"
+    end
+    return table.concat(parts, ", ")
+end
+
+function GTab.statusText()
+    local text = GTab.last
+    if GTab.lastWhat then
+        text = string.format("%s\n%d claimed  ·  last: %s %s ago", text, GTab.total, GTab.lastWhat, agoText(os.clock() - GTab.lastAt))
+    end
+    return text
+end
+
+-- saving: the Guild tab settings are ONE file for every clone that shares the workspace folder, the Guild Boss team slot is per account.
+--   * AntiAfkGuildShared.json (+ .bak.json): Auto guild switch, check interval, the six "What it does" switches, skill branch.
+--     There is no account id in it: every account reads and writes the same file
+--   * the clones that are running take a change over within about 5 s (GTab.poll), so a change in one account shows up in all of them
+--   * written only when THIS clone changed something, never on a timer. Every write first re-reads the file, so only the values this
+--     clone edited itself are overwritten: a clone nobody touched can never overwrite what another clone saved
+--   * AntiAfkGuildSlot_<UserId>.json (+ .bak.json): the Guild Boss team slot, this account only (same rule as Elemental Rush)
+--   * first start of this build: no shared file yet -> this account's old AntiAfkGuild_<UserId>.json is taken over once, and the team
+--     slot is taken over once from the shared main file (it used to be saved there)
+GTab.sharedFile = "AntiAfkGuildShared.json"
+GTab.sharedBackup = "AntiAfkGuildShared.bak.json"
+GTab.slotFile = "AntiAfkGuildSlot_" .. tostring(Player.UserId) .. ".json"
+GTab.slotBackup = "AntiAfkGuildSlot_" .. tostring(Player.UserId) .. ".bak.json"
+GTab.FIELDS = { "on", "interval", "skillFirst", "checkin", "quests", "rewards", "pass", "thank", "skills" }
+GTab.base = {}           -- field -> the value the shared file is known to hold (as this clone last read or wrote it)
+GTab.sharedText = nil    -- the file's text as it was read / written last, to tell when another clone changed it
+GTab.nextPoll = 0
+GTab.rev = 0             -- goes up when a change of another clone was taken over, so the window knows when to redraw
+GTab.shownRev = 0
+GTab.migrated, GTab.slotMigrated = false, false
+GTab.slotBaseline, GTab.sharedFailed, GTab.slotFailed = nil, false, false
+
+function GTab.get(field)
+    if field == "on" then return GTab.on end
+    if field == "interval" then return GTab.interval end
+    if field == "skillFirst" then return GTab.skillFirst end
+    return GTab.opt[field]
+end
+
+function GTab.put(field, value)
+    if field == "on" then
+        GTab.setOn(value) -- starts / stops the loop at once
+    elseif field == "interval" then
+        GTab.interval = value
+    elseif field == "skillFirst" then
+        GTab.skillFirst = value
+    else
+        GTab.opt[field] = value
+    end
+end
+
+-- one file, checked: the decoded table and its text, or nil (missing / unreadable). Not tied to an account: it is the shared file
+function GTab.readShared(path)
+    if typeof(isfile) == "function" then
+        local okFile, exists = pcall(isfile, path)
+        if not (okFile and exists) then return nil end
+    end
+    local okRead, text = pcall(readfile, path)
+    if not (okRead and type(text) == "string") then return nil end
+    local okDecode, raw = pcall(function()
+        return HttpService:JSONDecode(text)
+    end)
+    if not (okDecode and type(raw) == "table") then return nil end
+    return raw, text
+end
+
+-- only well-formed values (the same limits as before)
+function GTab.clean(raw)
+    local out = {}
+    if type(raw) ~= "table" then return out end
+    if type(raw.on) == "boolean" then out.on = raw.on end
+    local every = tonumber(raw.interval)
+    if every then out.interval = math.clamp(math.floor(every), 30, 600) end
+    if raw.skillFirst == "power" or raw.skillFirst == "loot" or raw.skillFirst == "boss" then
+        out.skillFirst = raw.skillFirst
+    end
+    for _, key in ipairs(GTab.keys) do
+        if type(raw[key]) == "boolean" then
+            out[key] = raw[key]
+        end
+    end
+    return out
+end
+
+-- runs before the Guild tab is built, so the rows start with these values. `old` is what Save.load() gave (the shared main file),
+-- used only for the team slot, and only when this account has no slot file yet
+function GTab.applySaved(old)
+    if not Save.active then return end
+    local raw, text = GTab.readShared(GTab.sharedFile)
+    if not raw then raw, text = GTab.readShared(GTab.sharedBackup) end
+    local fields
+    if raw then
+        fields = GTab.clean(raw)
+        GTab.sharedText = text
+    else
+        local legacy = Elem.readFile(GTab.file) or Elem.readFile(GTab.backup) -- this account's file of the earlier builds
+        if legacy then
+            fields = GTab.clean(legacy)
+            GTab.migrated = true
+        end
+    end
+    if fields then
+        for _, field in ipairs(GTab.FIELDS) do
+            local value = fields[field]
+            if value ~= nil then
+                if field == "on" then
+                    GTab.savedOn = value -- the switch itself is turned on at the end of the start-up
+                else
+                    GTab.put(field, value)
+                end
+            end
+        end
+    end
+    -- the team slot is this account's own
+    local own = Elem.readFile(GTab.slotFile) or Elem.readFile(GTab.slotBackup)
+    local slot = own and tonumber(own.slot)
+    if slot then
+        Modes.slots.guild = math.clamp(math.floor(slot), 0, 9)
+    elseif type(old) == "table" and old.slotGuild then
+        Modes.slots.guild = old.slotGuild -- taken over once from the shared main file, written to the own file with the first save
+        GTab.slotMigrated = true
+    end
+end
+
+function GTab.arm()
+    -- a value taken over from the old per-account file has no shared file yet: an empty base makes the first flush write it
+    GTab.base = {}
+    if not GTab.migrated then
+        for _, field in ipairs(GTab.FIELDS) do
+            GTab.base[field] = GTab.get(field)
+        end
+    end
+    GTab.slotBaseline = GTab.slotMigrated and "" or tostring(Modes.slots.guild)
+    GTab.armed = true
+end
+
+-- did this clone change something the shared file does not hold yet?
+function GTab.dirty()
+    for _, field in ipairs(GTab.FIELDS) do
+        if GTab.get(field) ~= GTab.base[field] then
+            return true
+        end
+    end
+    return false
+end
+
+-- takes over what another clone saved. A value this clone edited itself (and did not write yet) stays; every other one follows the file.
+-- force = look now, otherwise at most once every 5 s
+function GTab.poll(force)
+    if not (Save.active and GTab.armed) then return end
+    local now = os.clock()
+    if not force and now < GTab.nextPoll then return end
+    GTab.nextPoll = now + 5
+    local raw, text = GTab.readShared(GTab.sharedFile)
+    if not raw or text == GTab.sharedText then return end
+    GTab.sharedText = text
+    local theirs = GTab.clean(raw)
+    local changed = false
+    for _, field in ipairs(GTab.FIELDS) do
+        local value = theirs[field]
+        if value ~= nil then
+            local mine = GTab.get(field)
+            if mine == GTab.base[field] and value ~= mine then
+                GTab.put(field, value)
+                changed = true
+            end
+            GTab.base[field] = value
+        end
+    end
+    if changed then
+        GTab.rev = GTab.rev + 1
+    end
+end
+
+function GTab.flush()
+    if not (Save.active and GTab.armed) then return end
+    -- the shared settings
+    if not GTab.sharedFailed then
+        GTab.poll(GTab.dirty()) -- a pending change of ours first picks up what another clone saved a moment ago
+        if GTab.dirty() then
+            local okEncode, text = pcall(function()
+                return HttpService:JSONEncode({
+                    version = 2,
+                    on = GTab.on, interval = GTab.interval, skillFirst = GTab.skillFirst,
+                    checkin = GTab.opt.checkin, quests = GTab.opt.quests, rewards = GTab.opt.rewards,
+                    pass = GTab.opt.pass, thank = GTab.opt.thank, skills = GTab.opt.skills,
+                })
+            end)
+            if okEncode and pcall(writefile, GTab.sharedFile, text) then
+                pcall(writefile, GTab.sharedBackup, text)
+                GTab.sharedText = text
+                for _, field in ipairs(GTab.FIELDS) do
+                    GTab.base[field] = GTab.get(field)
+                end
+            else
+                GTab.sharedFailed = true -- stop trying instead of failing again every 2 seconds
+            end
+        end
+    end
+    -- the Guild Boss team slot: this account only
+    if not GTab.slotFailed then
+        local signature = tostring(Modes.slots.guild)
+        if signature ~= GTab.slotBaseline then
+            local okEncode, text = pcall(function()
+                return HttpService:JSONEncode({ version = 1, userId = Player.UserId, slot = Modes.slots.guild })
+            end)
+            if okEncode and pcall(writefile, GTab.slotFile, text) then
+                pcall(writefile, GTab.slotBackup, text)
+                GTab.slotBaseline = signature
+            else
+                GTab.slotFailed = true
+            end
+        end
+    end
+end
+
+--========================--
 -- GUI                    --
 --========================--
 local C = {
@@ -7690,7 +8246,7 @@ local WIDTH = math.max(240, math.min(300, viewport.X - 20))
 local HEIGHT = math.max(180, math.min(460, viewport.Y - 70))
 local BAR_H = 36
 local TAB_H = 32
-local TAB_NAMES = { "Main", "Summon", "Food", "Discord", "Trade", "Modes", "Gear", "Auction" }
+local TAB_NAMES = { "Main", "Summon", "Food", "Discord", "Trade", "Modes", "Gear", "Auction", "Guild" }
 local TAB_W = 66 -- every tab is this wide; the strip scrolls sideways when they do not all fit
 local BUBBLE_SIZE = 44 -- the floating circle shown while the window is minimized
 local BUBBLE_IMAGE = "rbxassetid://116635124203075" -- picture on the floating circle (auto clicker icon)
@@ -9504,6 +10060,7 @@ local Saved = Save.load()
 Elem.applySaved() -- ELEM: its switch and picks come from this account's own file
 Story.applySaved(Saved) -- STORY: its switch, mode, stage and difficulty come from this account's own file
 Xchg.applySaved() -- AUCTION: its mode, prices and items come from this account's own file
+GTab.applySaved(Saved) -- GTAB: its switches and picks come from the shared Guild file, the Guild Boss team slot from this account's own file
 local function pick(saved, fallback)
     if saved ~= nil then
         return saved
@@ -9522,7 +10079,14 @@ if Saved then
     if Saved.slotRaid then Modes.slots.raid = Saved.slotRaid end
     if Saved.slotStory then Modes.slots.story = Saved.slotStory end
     if Saved.slotWorld then Modes.slots.world = Saved.slotWorld end
-    if Saved.slotGuild then Modes.slots.guild = Saved.slotGuild end
+    if type(Saved.fightStyle) == "table" then -- FIGHT
+        for _, kind in ipairs(Fight.kinds) do
+            local value = Saved.fightStyle[kind]
+            if value == "leave" or value == "auto" or value == "manual" then
+                Fight.want[kind] = value
+            end
+        end
+    end
     if Saved.raidBosses and #Saved.raidBosses > 0 then Raid.bosses = Saved.raidBosses end
     if Saved.raidDiffs and #Saved.raidDiffs > 0 then Raid.diffs = Saved.raidDiffs end
     if Saved.crestChoices and #Saved.crestChoices > 0 then
@@ -9535,7 +10099,6 @@ if Saved then
     if Saved.crestKeep then Crest.keep = Saved.crestKeep end
     if Saved.crestManual ~= nil then Crest.manual = Saved.crestManual end
     if Saved.crestUpgrade ~= nil then Crest.upgrade = Saved.crestUpgrade end
-    if Saved.resume ~= nil then Resume.on = Saved.resume end
     if Saved.bubbleX then Ui.bubbleX = Saved.bubbleX end
     if Saved.bubbleY then Ui.bubbleY = Saved.bubbleY end
     if Saved.crestHeroes then Crest.picked = Saved.crestHeroes end
@@ -9609,7 +10172,7 @@ if not Fps.supported then
 end
 
 section("Rewards")
-Ui.claimSwitch = switchRow("Auto claim rewards", "Daily, missions, milestones, offline")
+Ui.claimSwitch = switchRow("Auto claim rewards", "Daily, VIP XP, missions, milestones, offline")
 Ui.claimStatus = makeLabel({
     Parent = row(30),
     Size = UDim2.fromScale(1, 1),
@@ -10434,7 +10997,6 @@ Rush.ui = switchRow("Auto Boss Rush", "Clears the picked rush, then back to Infi
 Rush.group = chipGroup("Boss Rush", { "bijuu" }, { Rush.id }, 1, function(list)
     if list[1] then Rush.id = list[1] end
 end)
-Resume.ui = switchRow("Return to the previous mode", "Each account goes back to what it was doing")
 Rush.status = makeLabel({
     Parent = row(58),
     Size = UDim2.fromScale(1, 1),
@@ -10445,18 +11007,7 @@ Rush.status = makeLabel({
     Text = Rush.last,
 })
 
--- GUILD: Auto Guild Boss
-section("Guild Boss")
-GBoss.ui = switchRow("Auto Guild Boss", "Fights the week's guild boss until no fights are left")
-GBoss.status = makeLabel({
-    Parent = row(58),
-    Size = UDim2.fromScale(1, 1),
-    TextSize = 11,
-    TextColor3 = C.sub,
-    TextWrapped = true,
-    TextYAlignment = Enum.TextYAlignment.Top,
-    Text = GBoss.last,
-})
+-- GUILD: Auto Guild Boss moved to the Guild tab (GTAB)
 
 -- ELEM: Elemental Rush
 section("Elemental Rush")
@@ -10669,7 +11220,7 @@ Ui.slotStory = Ui.slotDropdown("Story", "story")
 Ui.slotRush = Ui.slotDropdown("Boss Rush", "rush")
 Ui.slotRaid = Ui.slotDropdown("Raid", "raid")
 Ui.slotWorld = Ui.slotDropdown("World Boss", "world")
-Ui.slotGuild = Ui.slotDropdown("Guild Boss", "guild")
+-- (the Guild Boss team slot dropdown is in the Guild tab now)
 Ui.slotHint = makeLabel({
     Parent = row(30),
     Size = UDim2.fromScale(1, 1),
@@ -10678,6 +11229,40 @@ Ui.slotHint = makeLabel({
     TextWrapped = true,
     TextYAlignment = Enum.TextYAlignment.Top,
     Text = "Current: the slot in use stays",
+})
+
+-- FIGHT: the AUTO / MANUAL button per kind of fight
+section("Fight style (AUTO button)")
+function Ui.fightDropdown(title, kind)
+    local group = chipGroup(title, {}, { Fight.want[kind] }, 1, function(list)
+        local value = list[1]
+        if (value == "leave" or value == "auto" or value == "manual") and Fight.want[kind] ~= value then
+            Fight.want[kind] = value
+            if Fight.kind == kind then
+                pcall(Fight.apply, kind) -- this fight is on right now: apply the new pick at once
+            end
+        end
+    end)
+    group.add("leave", "Leave as is")
+    group.add("auto", "AUTO")
+    group.add("manual", "MANUAL")
+    return group
+end
+Ui.fightInfinite = Ui.fightDropdown("Infinite Waves", "infinite")
+Ui.fightStory = Ui.fightDropdown("Story", "story")
+Ui.fightRush = Ui.fightDropdown("Boss Rush", "rush")
+Ui.fightElem = Ui.fightDropdown("Elemental Rush", "erush")
+Ui.fightRaid = Ui.fightDropdown("Raid", "raid")
+Ui.fightWorld = Ui.fightDropdown("World Boss", "wboss")
+Ui.fightGuild = Ui.fightDropdown("Guild Boss", "gboss")
+makeLabel({
+    Parent = row(30),
+    Size = UDim2.fromScale(1, 1),
+    TextSize = 11,
+    TextColor3 = C.sub,
+    TextWrapped = true,
+    TextYAlignment = Enum.TextYAlignment.Top,
+    Text = "Sets the AUTO button when that fight starts, and puts it back after. Leave as is = not touched",
 })
 
 -- Gear: Auto Crest and Auto Reforge
@@ -11287,6 +11872,85 @@ do
     end
 end
 
+-- Guild: Auto guild (check-in, claims, pass, thank you, skill points) and the Guild Boss (GTAB; the Guild Boss moved here from Modes)
+do
+    usePage(9)
+    section("Auto guild")
+    GTab.ui = switchRow("Auto guild", "Check-in, claims, pass tiers and thank yous")
+    Ui.gStatus = makeLabel({
+        Parent = row(44),
+        Size = UDim2.fromScale(1, 1),
+        TextSize = 11,
+        TextColor3 = C.sub,
+        TextWrapped = true,
+        TextYAlignment = Enum.TextYAlignment.Top,
+        Text = GTab.last,
+    })
+    Ui.gWaiting = statRow("Waiting")
+
+    local claimRow = row(36)
+    Ui.gClaimButton = new("TextButton", {
+        Parent = claimRow,
+        Size = UDim2.fromScale(1, 1),
+        BackgroundColor3 = C.bar,
+        BorderSizePixel = 0,
+        AutoButtonColor = false,
+        Font = Enum.Font.GothamBold,
+        TextSize = 13,
+        TextColor3 = C.text,
+        Text = "Claim now",
+    })
+    new("UICorner", { Parent = Ui.gClaimButton, CornerRadius = UDim.new(0, 8) })
+    connect(Ui.gClaimButton.Activated, function()
+        GTab.claimNow()
+    end)
+
+    Ui.gEvery = numberRow("Check every (sec)", GTab.interval, function(value)
+        GTab.interval = math.clamp(math.floor(value), 30, 600)
+        Ui.gEvery.Text = tostring(GTab.interval)
+    end)
+
+    section("What it does")
+    GTab.optUi = {}
+    for _, item in ipairs(GTab.options) do
+        GTab.optUi[item[1]] = switchRow(item[2], item[3])
+    end
+    GTab.skillGroup = chipGroup("Skill points go first to", { "Power", "Loot", "Boss" },
+        { string.upper(string.sub(GTab.skillFirst, 1, 1)) .. string.sub(GTab.skillFirst, 2) }, 3, function(list)
+            if list[1] then GTab.skillFirst = string.lower(list[1]) end
+        end)
+
+    -- GUILD: Auto Guild Boss (moved here from the Modes tab; nothing else about it changed)
+    section("Guild Boss")
+    GBoss.ui = switchRow("Auto Guild Boss", "Fights the week's guild boss until no fights are left")
+    GBoss.status = makeLabel({
+        Parent = row(58),
+        Size = UDim2.fromScale(1, 1),
+        TextSize = 11,
+        TextColor3 = C.sub,
+        TextWrapped = true,
+        TextYAlignment = Enum.TextYAlignment.Top,
+        Text = GBoss.last,
+    })
+    Ui.slotGuild = Ui.slotDropdown("Guild Boss team slot", "guild")
+end
+
+function Ui.refreshGuild()
+    if GTab.shownRev ~= GTab.rev then -- another clone changed the shared Guild settings (GTab.poll): show them
+        GTab.shownRev = GTab.rev
+        GTab.ui.draw(GTab.on)
+        for key, item in pairs(GTab.optUi) do
+            item.draw(GTab.opt[key])
+        end
+        Ui.gEvery.Text = tostring(GTab.interval)
+        GTab.skillGroup.set({ string.upper(string.sub(GTab.skillFirst, 1, 1)) .. string.sub(GTab.skillFirst, 2) })
+        Tabs.mark(9, GTab.on or GBoss.on)
+    end
+    setText(Ui.gStatus, GTab.statusText())
+    setText(Ui.gWaiting, GTab.waitingText())
+    setText(GBoss.status, GBoss.statusText()) -- GUILD
+end
+
 local function syncSwitches()
     Ui.afkSwitch.draw(Afk.enabled)
     Ui.fpsSwitch.draw(Fps.enabled)
@@ -11299,10 +11963,13 @@ local function syncSwitches()
     Replay.ui.draw(Replay.on) -- REPLAY
     Rush.ui.draw(Rush.on)
     GBoss.ui.draw(GBoss.on) -- GUILD
+    GTab.ui.draw(GTab.on) -- GTAB
+    for key, item in pairs(GTab.optUi) do
+        item.draw(GTab.opt[key])
+    end
     WBoss.ui.draw(WBoss.on) -- WORLD
     Elem.ui.draw(Elem.on) -- ELEM
     Elem.keysUi.draw(Elem.useKeys)
-    Resume.ui.draw(Resume.on)
     Raid.ui.draw(Raid.on)
     Story.ui.draw(Story.on)
     Crest.ui.draw(Crest.on)
@@ -11327,7 +11994,8 @@ local function syncSwitches()
     Tabs.mark(3, Food.cook or Food.eat)
     Tabs.mark(4, Hook.gemsOn or Hook.gearOn)
     Tabs.mark(5, Trade.send or Trade.accept)
-    Tabs.mark(6, Rush.on or Raid.on or Story.on or Elem.on or GBoss.on or WBoss.on)
+    Tabs.mark(6, Rush.on or Raid.on or Story.on or Elem.on or WBoss.on)
+    Tabs.mark(9, GTab.on or GBoss.on) -- GTAB
     Tabs.mark(7, Crest.on or Reforge.on)
 end
 
@@ -11472,7 +12140,6 @@ end
 
 function Ui.refreshModes()
     setText(Rush.status, Rush.statusText())
-    setText(GBoss.status, GBoss.statusText()) -- GUILD
     setText(WBoss.status, WBoss.statusText()) -- WORLD
     setText(Elem.status, Elem.statusText()) -- ELEM
     setText(Raid.status, Raid.statusText())
@@ -11488,7 +12155,7 @@ function Ui.refreshGear()
     setText(Reforge.status, Reforge.statusText())
 end
 
-local refreshers = { Ui.refreshMain, Ui.refreshSummon, Ui.refreshFood, Ui.refreshDiscord, Ui.refreshTrade, Ui.refreshModes, Ui.refreshGear, Ui.refreshAuction }
+local refreshers = { Ui.refreshMain, Ui.refreshSummon, Ui.refreshFood, Ui.refreshDiscord, Ui.refreshTrade, Ui.refreshModes, Ui.refreshGear, Ui.refreshAuction, Ui.refreshGuild }
 
 local function refresh()
     local update = refreshers[Tabs.active]
@@ -11512,6 +12179,19 @@ connect(Ui.xBuySwitch.hit.Activated, function()
     Xchg.setOn("buy", not Xchg.buyOn)
     syncSwitches()
 end)
+
+-- GTAB: the Guild tab switches (the Guild Boss switch is wired with the other modes below)
+connect(GTab.ui.hit.Activated, function()
+    GTab.setOn(not GTab.on)
+    syncSwitches()
+    refresh()
+end)
+for key, item in pairs(GTab.optUi) do
+    connect(item.hit.Activated, function()
+        GTab.opt[key] = not GTab.opt[key]
+        syncSwitches()
+    end)
+end
 
 -- toggles
 connect(Ui.afkSwitch.hit.Activated, function()
@@ -11583,11 +12263,6 @@ connect(Elem.keysUi.hit.Activated, function()
     Elem.useKeys = not Elem.useKeys
     syncSwitches()
     refresh()
-end)
-
-connect(Resume.ui.hit.Activated, function()
-    Resume.on = not Resume.on
-    syncSwitches()
 end)
 
 connect(Raid.ui.hit.Activated, function()
@@ -11751,6 +12426,8 @@ function App.Unload()
     pcall(Elem.flush) -- ELEM
     pcall(Story.flush) -- STORY
     pcall(Xchg.flush) -- AUCTION
+    pcall(GTab.flush) -- GTAB
+    pcall(Fight.restore) -- FIGHT: the AUTO button goes back to what it was
     App.alive = false
     if App.StopDrag then
         App.StopDrag()
@@ -12062,8 +12739,24 @@ if Xchg.savedSell or Xchg.savedBuy then
     pcall(syncSwitches)
 end
 
+-- GTAB: switch Auto guild on again (the saved value wins; CONFIG.GuildAutoStart is only for the very first run)
+if pick(GTab.savedOn, CONFIG.GuildAutoStart) then
+    GTab.setOn(true)
+    pcall(syncSwitches)
+end
+
+-- FIGHT: watch the Battle messages (AUTO / MANUAL per kind of fight); the loop only retries until the remote is there
+startLoop("fight", function(isAlive)
+    while isAlive() and not Fight.conn do
+        pcall(Fight.start)
+        if Fight.conn then break end
+        sleep(5, isAlive)
+    end
+end)
+
 -- from here on, any change to a switch or a pick is written to the file within ~2 seconds
 Save.arm()
+GTab.arm() -- GTAB
 Elem.arm() -- ELEM
 Story.arm() -- STORY
 Xchg.arm() -- AUCTION
@@ -12076,6 +12769,7 @@ if Save.active then
                 pcall(Elem.flush) -- ELEM
                 pcall(Story.flush) -- STORY
                 pcall(Xchg.flush) -- AUCTION
+                pcall(GTab.flush) -- GTAB
             end
         end
     end)
